@@ -207,11 +207,33 @@ def utility_bars(table, outdir, tag):
     _save(fig, outdir, f"{tag}_12_utility_vs_baselines")
 
 
-def stress_curve(xs, loa, user, xlabel, title, outdir, name, invert=False):
+def stress_curve(xs, loa, user, xlabel, title, outdir, name, invert=False, loa_sd=None):
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.plot(xs, loa, "o-", label="LOA policy")
+    if loa_sd is not None and np.any(np.asarray(loa_sd) > 0):
+        ax.fill_between(xs, np.asarray(loa) - loa_sd, np.asarray(loa) + loa_sd, alpha=.2,
+                        label="LOA ±1 SD across folds")
     ax.plot(xs, user, "s--", label="User-only", color="#c44e52")
     ax.set_xlabel(xlabel); ax.set_ylabel("Mean utility per window"); ax.set_title(title); ax.legend()
     if invert:
         ax.invert_xaxis()
     _save(fig, outdir, name)
+
+
+def user_error_sweep(table, rates, outdir, tag):
+    """table: {condition: {policy: [(lo, mean, hi) per rate]}}.  Utility vs assumed unassisted-user error rate."""
+    conds = list(table)
+    fig, axs = plt.subplots(1, len(conds), figsize=(4.6 * len(conds), 4.2), sharey=True, squeeze=False)
+    styles = {"LOA policy": ("o-", "#1f77b4"), "User-only": ("s--", "#c44e52"),
+              "Autonomy-only": ("^:", "#2ca02c"), "Blend (a=c)": ("v:", "#9467bd")}
+    for ax, c in zip(axs[0], conds):
+        for pol, (fmt, col) in styles.items():
+            v = np.array(table[c][pol])
+            ax.errorbar(rates, v[:, 1], yerr=[v[:, 1] - v[:, 0], v[:, 2] - v[:, 1]], fmt=fmt, color=col,
+                        capsize=2, label=pol)
+        ax.axhline(0, color="k", lw=.5, ls="--")
+        ax.set_title(c); ax.set_xlabel("Assumed user error rate")
+    axs[0][0].set_ylabel("Mean utility per window (participant-level 95% CI)")
+    axs[0][0].legend(fontsize=8)
+    fig.suptitle(f"Does LOA beat an imperfect user? - {tag}")
+    _save(fig, outdir, f"{tag}_13_user_error_sweep")
