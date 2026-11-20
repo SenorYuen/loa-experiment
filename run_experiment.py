@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""
+End-to-end LoA experiment on NinaPro DB2 / DB3 / DB6 (10 participants each).
+
+  python run_experiment.py --data-dir data --out-dir results/real
+
+Pipeline
+  1. Unzip DB{2,3,6}_s{1..10}.zip, window (200 ms), Hudgins features, Power/Lateral/Hook labels.
+  2. DB2: train / calibration / test split BY PARTICIPANT (default) or by repetition.
+     Decoder -> confidence c = max class probability.
+  3. Calibration curve on the CALIBRATION split -> tau_low, tau_high at the accuracy targets.
+     Everything is reported on the held-out TEST split (never used for thresholds).
+  4. DB3 amputees: DB2 model + DB2 thresholds, no retraining (generalization check).
+  5. DB6: train on day 1 AM, calibrate day 1 PM, test days 2-5 (electrode shift / drift).
+  6. LOA policy (src/policy.py) vs 4 baselines (src/metrics.py): utility, bootstrap CI, d, Wilcoxon.
+  7. Stress tests on DB2 test: channel dropout and amplitude scaling.
+Outputs: PNG figures, results_table.csv, utility_table.csv, thresholds.json under --out-dir/<decoder>/.
+"""
+import argparse
+import json
+import warnings
+from pathlib import Path
+
+import numpy as np
+from scipy.stats import wilcoxon
+from sklearn.preprocessing import StandardScaler
+
+from src import plots
+from src.calibration import assign_loa, ece, threshold_for
+from src.data_loader import K, CLASS_NAMES, extract_zips, load_db, subset  # noqa: F401
+from src.decoder import EMGDecoder
+from src.metrics import (bootstrap_ci, cohens_d, run_autonomy_only, run_blend, run_oracle,
+                         run_user_only)
+from src.policy import LOAPolicy
+
+SEED = 42
+RHO = 0.70
+LEVELS = {0: "L0", 2: "L2", 3: "L3"}
+
+
+# ── Model wrapper (scaler + EMGDecoder, always returns K probability columns) ─
+class Fitted:
+    def __init__(self, name, X, y, max_train, seed=SEED):
+        rng = np.random.default_rng(seed)
+        if len(y) > max_train:
+            keep = np.concatenate([
+                rng.choice(np.where(y == c)[0], min((y == c).sum(), max_train // K), replace=False)
+                for c in range(K) if (y == c).any()])
+            X, y = X[keep], y[keep]
+        self.sc = StandardScaler().fit(X)
+        self.dec = EMGDecoder(model_type=name, calibrate=(name == "lda"), random_state=seed,
+                              class_weight="balanced" if name == "svm" else None)
+        self.dec.fit(self.sc.transform(X), y)
+
+    def score(self, X):
+        p = self.dec.predict_proba(self.sc.transform(X))
+        full = np.zeros((len(X), K)); full[:, self.dec.le.classes_] = p
+        return full, full.argmax(1), full.max(1)
+
+
+def split_db2(d, mode, n_test, n_cal):
+    if mode == "rep":
+        sel = lambda reps: np.isin(d["rep"], reps)
+        return subset(d, sel([1, 3, 4])), subset(d, sel([2, 5])), subset(d, sel([6]))
+    subs = [int(v) for v in sorted(np.unique(d["subj"]))]
+    te, ca = subs[-n_test:], subs[-(n_test + n_cal):-n_test]
+    tr = subs[:-(n_test + n_cal)]
+    print(f"  DB2 subject split: train={tr} cal={ca} test={te}")
+    return (subset(d, np.isin(d["subj"], tr)), subset(d, np.isin(d["subj"], ca)),
+            subset(d, np.isin(d["subj"], te)))
+
+
+# ── Evaluation helpers ───────────────────────────────────────────────────────
+def simulate(policy, conf, pred, y, seed=SEED):
+    r = np.clip(np.random.default_rng(seed).normal(0.72, 0.08, len(conf)), 0, 1)
+    return policy.simulate(conf, pred, y, r), r
+
+
+def condition_row(name, model, d, policy):
+    proba, pred, conf = model.score(d["X"])
+    ok = pred == d["y"]
+    log, r = simulate(policy, conf, pred, d["y"])
+    lv = np.array([e.level for e in log])
+    row = dict(condition=name, n=len(ok), accuracy=float(ok.mean()), mean_conf=float(conf.mean()),
+               ece=ece(conf, ok), mean_utility=float(np.mean([e.utility for e in log])))
+    for l, nm in LEVELS.items():
+        row[f"frac_{nm}"] = float((lv == l).mean())
+        row[f"acc_{nm}"] = float(ok[lv == l].mean()) if (lv == l).any() else np.nan
+    return row, dict(proba=proba, pred=pred, conf=conf, ok=ok, levels=lv, log=log)
+
+
+def utility_stats(policy, conf, pred, y):
+    """LOA vs four baselines: bootstrap CI, Cohen's d vs user-only, Wilcoxon p vs user/autonomy."""
+    log, _ = simulate(policy, conf, pred, y)
+    runs = {"LOA policy": log, "User-only": run_user_only(y), "Autonomy-only": run_autonomy_only(pred, y),
+            "Oracle": run_oracle(y), "Blend (a=c)": run_blend(conf, pred, y)}
+    u = {k: np.array([e.utility for e in v]) for k, v in runs.items()}
+    ci = {k: bootstrap_ci(v, n_boot=1000, seed=SEED) for k, v in u.items()}
+    stats = {"d_vs_user": cohens_d(u["LOA policy"], u["User-only"]),
+             "d_vs_autonomy": cohens_d(u["LOA policy"], u["Autonomy-only"])}
+    for k in ("User-only", "Autonomy-only"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                stats[f"p_vs_{k}"] = float(wilcoxon(u["LOA policy"], u[k]).pvalue)
+        except ValueError:                       # identical utilities
+            stats[f"p_vs_{k}"] = float("nan")
+    return ci, stats
+
+
+def stress_tests(model, d, policy, out):
+    C = d["X"].shape[1] // 5
+    X, y = d["X"], d["y"]
+    user_u = 1.0 - 0.05
+    n_drops = list(range(0, C // 2 + 1))
+    loa_drop = []
+    for nd in n_drops:
+        vals = []
+        for rep in range(5 if nd else 1):
+            Xp = X.copy()
+            for ch in np.random.default_rng(SEED + 10 * nd + rep).choice(C, nd, replace=False):
+                Xp[:, [j * C + ch for j in range(5)]] = 0.0
+            _, pred, conf = model.score(Xp)
+            vals.append(np.mean([e.utility for e in simulate(policy, conf, pred, y)[0]]))
+        loa_drop.append(float(np.mean(vals)))
+    plots.stress_curve(n_drops, loa_drop, [user_u] * len(n_drops), f"Channels dropped (of {C})",
+                       "Stress test A: channel dropout", out, "STRESS_A_dropout")
+    scales = [1.0, 0.75, 0.5, 0.25]
+    loa_amp = []
+    for s in scales:
+        Xp = X.copy()
+        for j in (0, 1, 2):                      # MAV, RMS, WL scale with amplitude
+            Xp[:, j * C:(j + 1) * C] *= s
+        _, pred, conf = model.score(Xp)
+        loa_amp.append(float(np.mean([e.utility for e in simulate(policy, conf, pred, y)[0]])))
+    plots.stress_curve(scales, loa_amp, [user_u] * len(scales), "EMG amplitude scale (1.0 = none)",
+                       "Stress test B: amplitude scaling (fatigue)", out, "STRESS_B_amplitude", invert=True)
+
+    def breakeven(xs, ys):
+        for x, v in zip(xs, ys):
+            if v < user_u:
+                return x
+        return None
+    return dict(dropout={int(a): b for a, b in zip(n_drops, loa_drop)},
+                amplitude={str(a): b for a, b in zip(scales, loa_amp)},
+                user_only_utility=user_u, dropout_breakeven=breakeven(n_drops, loa_drop),
+                amplitude_breakeven=breakeven(scales, loa_amp))
+
+
+def full_report(tag, model, cal, test, targets, method, out):
+    _, _, cconf = model.score(cal["X"])
+    cok = model.score(cal["X"])[1] == cal["y"]
+    lo = threshold_for(cconf, cok, targets[0], method)
+    hi = max(threshold_for(cconf, cok, targets[1], method), lo)
+    print(f"[{tag}] tau_low={lo:.3f} (target {targets[0]:.0%})  tau_high={hi:.3f} (target {targets[1]:.0%})")
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        print(f"[{tag}] WARNING: target accuracy never reached on calibration split -> level unreachable.")
+    policy = LOAPolicy(tau_low=lo, tau_high=hi, rho=RHO)
+    row, a = condition_row(f"{tag} test", model, test, policy)
+    taus = [lo, hi]
+    y = test["y"]
+    plots.confusion(y, a["pred"], out, tag)
+    plots.per_class_prf(y, a["pred"], out, tag)
+    plots.roc_ovr(y, a["proba"], out, tag)
+    plots.calibration_curve(cconf, cok, taus, targets, out, f"{tag}_calibration_split")
+    plots.calibration_curve(a["conf"], a["ok"], taus, targets, out, f"{tag}_test_split")
+    plots.confidence_hist(a["conf"], a["ok"], taus, out, tag)
+    plots.accuracy_vs_threshold(a["conf"], a["ok"], taus, targets, out, tag)
+    plots.risk_coverage(a["conf"], a["ok"], taus, out, tag)
+    plots.confidence_timeline(test, a["conf"], a["ok"], a["levels"], lo, hi, out, tag)
+    plots.per_class_reliability(y, a["proba"], out, tag)
+    return lo, hi, policy, row, a
+
+
+def inspect(root, subjects):
+    from src.data_loader import find_files, load_mat, LABEL_MAP
+    for db in ("DB2", "DB3", "DB6"):
+        print(f"\n=== {db} ===")
+        for s_ in subjects:
+            fl = find_files(db, s_, root)
+            print(f"subject {s_}: {len(fl)} file(s)" + (f" e.g. {fl[0][0]}" if fl else "  <-- NOT FOUND"))
+        fl = find_files(db, subjects[0], root)
+        if fl:
+            emg, lab, rep = load_mat(fl[0][0])
+            u, c = np.unique(lab, return_counts=True)
+            print(f"first file {fl[0][0].name}: emg {emg.shape}, labels(count)={dict(zip(u.tolist(), c.tolist()))}")
+            print(f"  repetitions: {np.unique(rep).tolist()}  | mapped raw labels in LABEL_MAP: {sorted(LABEL_MAP[db])}")
+
+
+def write_csv(path, rows):
+    keys = list(rows[0].keys())
+    with open(path, "w") as f:
+        f.write(",".join(keys) + "\n")
+        for r in rows:
+            f.write(",".join(str(r.get(k, "")) for k in keys) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", default="data", help="folder holding DB2_s1, DB6_s1_a, s1_0 (DB3) ... folders")
+    ap.add_argument("--db6-map", default=None, help='override DB6 grasp->class map, e.g. "1:0,4:0,2:1,5:2" (0 Power,1 Lateral,2 Hook)')
+    ap.add_argument("--inspect", action="store_true", help="list files + label counts found, then exit")
+    ap.add_argument("--out-dir", default="results/real")
+    ap.add_argument("--n-subjects", type=int, default=10)
+    ap.add_argument("--n-channels", type=int, default=None, help="use first N channels (methods draft says 6)")
+    ap.add_argument("--split", choices=["subject", "rep"], default="subject")
+    ap.add_argument("--n-test-subjects", type=int, default=2)
+    ap.add_argument("--n-cal-subjects", type=int, default=2)
+    ap.add_argument("--target-low", type=float, default=0.60)
+    ap.add_argument("--target-high", type=float, default=0.85)
+    ap.add_argument("--threshold-method", choices=["cumulative", "bin"], default="cumulative")
+    ap.add_argument("--decoders", default="svm,lda")
+    ap.add_argument("--max-train", type=int, default=9000)
+    args = ap.parse_args()
+
+    subjects = list(range(1, args.n_subjects + 1))
+    if args.db6_map:
+        from src.data_loader import LABEL_MAP
+        LABEL_MAP["DB6"] = {int(a): int(b) for a, b in (kv.split(":") for kv in args.db6_map.split(","))}
+    extract_zips(args.data_dir, Path(args.data_dir) / "extracted")   # only does anything if .zip files exist
+    if args.inspect:
+        inspect(args.data_dir, subjects)
+        return
+    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects, args.n_channels)
+    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects, args.n_channels)
+    if not args.db6_map:
+        from src.data_loader import ensure_db6_map
+        ensure_db6_map(args.data_dir, subjects)
+    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects, args.n_channels)
+    for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6)):
+        cnt = {CLASS_NAMES[c]: int((dd["y"] == c).sum()) for c in range(K)}
+        print(f"{nm} windows per class: {cnt}")
+        if sum(v > 0 for v in cnt.values()) < K:
+            raise SystemExit(f"{nm}: fewer than {K} classes found after label mapping. Run --inspect and fix "
+                             f"LABEL_MAP in src/data_loader.py (or use --db6-map for DB6).")
+    tr, ca, te = split_db2(db2, args.split, args.n_test_subjects, args.n_cal_subjects)
+    print(f"DB2 windows train={len(tr['y'])} cal={len(ca['y'])} test={len(te['y'])} | "
+          f"DB3={len(db3['y'])} DB6={len(db6['y'])}")
+    day6 = (db6["sess"] - 1) // 2 + 1
+    base = db6["sess"].min()                       # first session available (e.g. day 1 morning)
+    first = db6["sess"] == base
+    if (db6["sess"] == base + 1).any():            # afternoon session of same day exists -> use it to calibrate
+        tr6, ca6 = subset(db6, first), subset(db6, db6["sess"] == base + 1)
+    else:                                          # only one session that day -> split it by repetition
+        half = np.median(db6["rep"][first])
+        tr6 = subset(db6, first & (db6["rep"] <= half)); ca6 = subset(db6, first & (db6["rep"] > half))
+    base_day = day6[first][0]
+    print(f"DB6 sessions found: {[int(v) for v in np.unique(db6['sess'])]}; train/cal from day {base_day}, test = later days")
+    targets = (args.target_low, args.target_high)
+
+    for dec_name in args.decoders.split(","):
+        out = Path(args.out_dir) / dec_name
+        out.mkdir(parents=True, exist_ok=True)
+        print(f"\n===== decoder: {dec_name.upper()} =====")
+        rows, util_rows, summary, util_table = [], [], {}, {}
+
+        m2 = Fitted(dec_name, tr["X"], tr["y"], args.max_train)
+        lo2, hi2, pol2, row, a2 = full_report("DB2", m2, ca, te, targets, args.threshold_method, out)
+        rows.append(row); summary["DB2"] = dict(tau_low=lo2, tau_high=hi2)
+        ci, st = utility_stats(pol2, a2["conf"], a2["pred"], te["y"])
+        util_table["DB2 test"] = ci; util_rows.append(dict(condition="DB2 test", **st))
+        summary["stress"] = stress_tests(m2, te, pol2, out)
+
+        row, a3 = condition_row("DB3 transfer", m2, db3, pol2)
+        rows.append(row)
+        plots.confusion(db3["y"], a3["pred"], out, "DB3_transfer")
+        plots.calibration_curve(a3["conf"], a3["ok"], [lo2, hi2], targets, out, "DB3_transfer")
+        plots.confidence_timeline(db3, a3["conf"], a3["ok"], a3["levels"], lo2, hi2, out, "DB3_transfer")
+        ci, st = utility_stats(pol2, a3["conf"], a3["pred"], db3["y"])
+        util_table["DB3 transfer"] = ci; util_rows.append(dict(condition="DB3 transfer", **st))
+
+        m6 = Fitted(dec_name, tr6["X"], tr6["y"], args.max_train)
+        lo6, hi6, pol6, row, a6 = full_report("DB6", m6, ca6, subset(db6, day6 > base_day), targets,
+                                              args.threshold_method, out)
+        rows.append(row); summary["DB6"] = dict(tau_low=lo6, tau_high=hi6)
+        for dd in sorted(set(day6[day6 > base_day])):
+            dsub = subset(db6, day6 == dd)
+            row, a = condition_row(f"DB6 day{dd}", m6, dsub, pol6)
+            rows.append(row)
+            ci, st = utility_stats(pol6, a["conf"], a["pred"], dsub["y"])
+            util_table[f"DB6 day{dd}"] = ci; util_rows.append(dict(condition=f"DB6 day{dd}", **st))
+
+        plots.level_summary(rows, out)
+        plots.utility_bars(util_table, out, dec_name.upper())
+        summary["targets"] = dict(low=targets[0], high=targets[1], method=args.threshold_method, rho=RHO,
+                                  split=args.split, n_channels=args.n_channels)
+        json.dump(summary, open(out / "thresholds.json", "w"), indent=2)
+        write_csv(out / "results_table.csv", rows)
+        flat = []
+        for cond, d in util_table.items():
+            r = dict(condition=cond)
+            for pol, (lo, m, hi) in d.items():
+                r[f"{pol}_mean"], r[f"{pol}_lo"], r[f"{pol}_hi"] = m, lo, hi
+            r.update(next(x for x in util_rows if x["condition"] == cond))
+            flat.append(r)
+        write_csv(out / "utility_table.csv", flat)
+        print("\ncondition, n, accuracy, mean_conf, ece, utility, frac L0/L2/L3, acc L0/L2/L3")
+        for r in rows:
+            print(f"{r['condition']:<14} n={r['n']:<6} acc={r['accuracy']:.3f} conf={r['mean_conf']:.3f} "
+                  f"ece={r['ece']:.3f} util={r['mean_utility']:.3f} | "
+                  f"{r['frac_L0']:.2f}/{r['frac_L2']:.2f}/{r['frac_L3']:.2f} | "
+                  f"{r['acc_L0']:.2f}/{r['acc_L2']:.2f}/{r['acc_L3']:.2f}")
+        print(f"Outputs in {out}/")
+
+
+if __name__ == "__main__":
+    main()
