@@ -1,119 +1,64 @@
-"""
-EMG decoder: LDA and SVM with calibrated confidence posteriors.
-
-Confidence c = max posterior probability over grasp classes, used as
-the LOA level-transition signal (see policy.py).
-"""
+"""EMG grasp decoder: LDA (isotonic-calibrated) or RBF-SVM, returning calibrated class posteriors."""
+from __future__ import annotations
 
 import numpy as np
-from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.svm import SVC
 from sklearn.calibration import CalibratedClassifierCV
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.preprocessing import LabelEncoder
+from sklearn.svm import SVC
 
 
 class EMGDecoder:
     """
-    Wrapper around LDA or SVM that exposes per-window confidence.
-
     Parameters
     ----------
-    model_type : 'lda' | 'svm'
-    calibrate  : whether to apply isotonic calibration (recommended for LDA)
-    random_state : for reproducibility
+    model_type   : "lda" or "svm"
+    calibrate    : wrap the model in CalibratedClassifierCV (isotonic, 3-fold). Used for LDA.
+    class_weight : passed to SVC (e.g. "balanced")
+    C            : SVM regularisation (default 1.0, RBF kernel)
+
+    Attributes
+    ----------
+    le : fitted LabelEncoder; le.classes_ are the class labels actually seen in training.
+         predict_proba columns follow le.classes_ order.
     """
 
-    def __init__(
-        self,
-        model_type: str = "lda",
-        calibrate: bool = True,
-        random_state: int = 42,
-    ):
-        self.model_type   = model_type
-        self.calibrate    = calibrate
+    def __init__(self, model_type="lda", calibrate=True, random_state=42,
+                 class_weight=None, C=1.0, cv=3):
+        self.model_type = model_type.lower()
+        self.calibrate = calibrate
         self.random_state = random_state
-        self.le           = LabelEncoder()
-        self._fitted      = False
+        self.class_weight = class_weight
+        self.C = C
+        self.cv = cv
+        self.le = LabelEncoder()
+        self.model = None
 
-        if model_type == "lda":
-            base = LinearDiscriminantAnalysis()
-        elif model_type == "svm":
-            base = SVC(
-                kernel="rbf",
-                C=1.0,
-                gamma="scale",
-                probability=True,
-                random_state=random_state,
-            )
+    def _base(self):
+        if self.model_type == "lda":
+            return LinearDiscriminantAnalysis()
+        if self.model_type == "svm":
+            return SVC(kernel="rbf", C=self.C, probability=True,
+                       class_weight=self.class_weight, random_state=self.random_state)
+        raise ValueError(f"unknown model_type {self.model_type!r} (use 'lda' or 'svm')")
+
+    def fit(self, X, y):
+        yi = self.le.fit_transform(y)
+        base = self._base()
+        if self.calibrate:
+            min_cls = np.bincount(yi).min()
+            cv = max(2, min(self.cv, int(min_cls)))
+            self.model = CalibratedClassifierCV(base, method="isotonic", cv=cv)
         else:
-            raise ValueError(f"Unknown model_type '{model_type}'. Use 'lda' or 'svm'.")
-
-        if calibrate:
-            self.clf = CalibratedClassifierCV(base, cv=3, method="isotonic")
-        else:
-            self.clf = base
-
-    # ── Training ──────────────────────────────────────────────────────────────
-
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "EMGDecoder":
-        y_enc = self.le.fit_transform(y)
-        self.clf.fit(X, y_enc)
-        self._fitted = True
+            self.model = base
+        self.model.fit(X, yi)
         return self
 
-    # ── Inference ─────────────────────────────────────────────────────────────
+    def predict_proba(self, X):
+        return self.model.predict_proba(X)
 
-    def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        """Return (n_windows, n_classes) posterior matrix."""
-        self._check_fitted()
-        return self.clf.predict_proba(X)
+    def predict(self, X):
+        return self.le.inverse_transform(self.predict_proba(X).argmax(1))
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Return predicted class label (original encoding) per window."""
-        self._check_fitted()
-        enc = np.argmax(self.predict_proba(X), axis=1)
-        return self.le.inverse_transform(enc)
-
-    def confidence(self, X: np.ndarray) -> np.ndarray:
-        """
-        Return scalar confidence c = max posterior per window.
-
-        This is the signal fed to the LOA policy.
-        Shape: (n_windows,)
-        """
-        return np.max(self.predict_proba(X), axis=1)
-
-    # ── Calibration helper ────────────────────────────────────────────────────
-
-    def calibration_data(
-        self, X: np.ndarray, y_true: np.ndarray, n_bins: int = 10
-    ) -> tuple:
-        """
-        Bin windows by confidence and compute observed accuracy per bin.
-
-        Returns
-        -------
-        bin_centres  : (n_bins,) midpoints of confidence bins
-        bin_accuracy : (n_bins,) fraction of correct predictions per bin
-        bin_counts   : (n_bins,) number of windows per bin
-        """
-        c    = self.confidence(X)
-        pred = self.predict(X)
-        correct = (pred == y_true).astype(float)
-
-        edges = np.linspace(0, 1, n_bins + 1)
-        centres, accuracies, counts = [], [], []
-
-        for lo, hi in zip(edges[:-1], edges[1:]):
-            mask = (c >= lo) & (c < hi)
-            if mask.sum() == 0:
-                continue
-            centres.append((lo + hi) / 2)
-            accuracies.append(correct[mask].mean())
-            counts.append(int(mask.sum()))
-
-        return np.array(centres), np.array(accuracies), np.array(counts)
-
-    def _check_fitted(self):
-        if not self._fitted:
-            raise RuntimeError("Call .fit() before predicting.")
+    def confidence(self, X):
+        return self.predict_proba(X).max(1)
