@@ -64,8 +64,9 @@ Two decoders are trained independently:
 threshold selection. Remaining subjects provide a 5-fold inner split for the
 calibration wrapper.
 
-**Confidence** c is the max posterior probability over the 15 classes:
+**Confidence** c is the max posterior probability over the 15 instances:
 c = max_k P(class=k | window). This scalar is the sole input to the LOA policy.
+- Note: 15 was chosen due to computation limitations; NinaPro DB2 contains 49 total movements, so 15 were arbitrarily chosen for the initial submission to gather preliminary results. A combination of results are chosen from E2 and E3 bins in DB2. 
 
 **Calibration curves** (Notebook 01, Figure A1): c is binned in 0.1-wide intervals;
 observed accuracy per bin is plotted. Thresholds are set where calibration curves
