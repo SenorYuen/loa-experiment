@@ -1,0 +1,35 @@
+{
+  "DB2": {
+    "tau_low": Infinity,
+    "tau_high": Infinity
+  },
+  "stress": {
+    "dropout": {
+      "0": 0.9500000000000002,
+      "1": 0.9500000000000002,
+      "2": 0.9500000000000002,
+      "3": 0.9500000000000002
+    },
+    "amplitude": {
+      "1.0": 0.9500000000000002,
+      "0.75": 0.9500000000000002,
+      "0.5": 0.9500000000000002,
+      "0.25": 0.9500000000000002
+    },
+    "user_only_utility": 0.95,
+    "dropout_breakeven": null,
+    "amplitude_breakeven": null
+  },
+  "DB6": {
+    "tau_low": 0.6436441102756891,
+    "tau_high": 0.9556232247284879
+  },
+  "targets": {
+    "low": 0.6,
+    "high": 0.85,
+    "method": "cumulative",
+    "rho": 0.7,
+    "split": "subject",
+    "n_channels": 6
+  }
+}
