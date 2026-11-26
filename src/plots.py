@@ -207,6 +207,35 @@ def utility_bars(table, outdir, tag):
     _save(fig, outdir, f"{tag}_12_utility_vs_baselines")
 
 
+def participant_utility_dots(u_part, ci, outdir, tag):
+    """
+    Per-participant utility dot plot with 95% bootstrap CI over participants.
+
+    u_part : dict  {policy_name: 1-D array of per-participant mean utilities}
+    ci     : dict  {policy_name: (lo, mean, hi)}
+    """
+    pols = list(u_part)
+    n_pols = len(pols)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    fig, ax = plt.subplots(figsize=(max(7, 1.4 * n_pols), 5))
+    for i, pol in enumerate(pols):
+        vals = u_part[pol]
+        lo, mn, hi = ci[pol]
+        x = i + np.random.default_rng(i).uniform(-0.15, 0.15, len(vals))
+        ax.scatter(x, vals, s=28, color=colors[i % len(colors)], alpha=0.7, zorder=3)
+        ax.errorbar(i, mn, yerr=[[mn - lo], [hi - mn]],
+                    fmt="D", markersize=7, capsize=5, lw=1.8,
+                    color=colors[i % len(colors)], label=f"{pol} ({mn:.3f})")
+    ax.axhline(0, color="k", lw=0.6, ls="--")
+    ax.set_xticks(range(n_pols), pols, rotation=20, ha="right")
+    ax.set_ylabel("Mean utility per window (per participant)")
+    ax.set_title(f"Per-participant utility — {tag}\n"
+                 f"dots = participants, diamond = mean, bars = 95% bootstrap CI over participants")
+    ax.legend(fontsize=8, loc="upper right")
+    _save(fig, outdir, f"{tag}_13_participant_utility_dots")
+
+
 def stress_curve(xs, loa, user, xlabel, title, outdir, name, invert=False):
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.plot(xs, loa, "o-", label="LOA policy")

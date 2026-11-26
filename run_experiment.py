@@ -27,7 +27,7 @@ from sklearn.preprocessing import StandardScaler
 
 from src import plots
 from src.calibration import assign_loa, ece, threshold_for
-from src.data_loader import K, CLASS_NAMES, extract_zips, load_db, subset  # noqa: F401
+from src.data_loader import K, K_DB6, CLASS_NAMES, extract_zips, load_db, subset  # noqa: F401
 from src.decoder import EMGDecoder
 from src.metrics import (bootstrap_ci, cohens_d, run_autonomy_only, run_blend, run_oracle,
                          run_user_only)
@@ -92,24 +92,35 @@ def condition_row(name, model, d, policy):
     return row, dict(proba=proba, pred=pred, conf=conf, ok=ok, levels=lv, log=log)
 
 
-def utility_stats(policy, conf, pred, y):
-    """LOA vs four baselines: bootstrap CI, Cohen's d vs user-only, Wilcoxon p vs user/autonomy."""
+def utility_stats(policy, conf, pred, y, subj):
+    """
+    LOA vs four baselines: per-participant utility, bootstrap CI over participants.
+
+    Returns
+    -------
+    ci     : {policy_name: (lo, mean, hi)}  — CI is over participant means
+    stats  : dict with Cohen's d (participant-level) and n_participants
+    u_part : {policy_name: array of per-participant mean utilities}
+    """
     log, _ = simulate(policy, conf, pred, y)
     runs = {"LOA policy": log, "User-only": run_user_only(pred, y),
             "Autonomy-only": run_autonomy_only(pred, y),
             "Oracle": run_oracle(y), "Blend (a=c)": run_blend(conf, pred, y)}
-    u = {k: np.array([e.utility for e in v]) for k, v in runs.items()}
-    ci = {k: bootstrap_ci(v, n_boot=1000, seed=SEED) for k, v in u.items()}
-    stats = {"d_vs_user": cohens_d(u["LOA policy"], u["User-only"]),
-             "d_vs_autonomy": cohens_d(u["LOA policy"], u["Autonomy-only"])}
-    for k in ("User-only", "Autonomy-only"):
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                stats[f"p_vs_{k}"] = float(wilcoxon(u["LOA policy"], u[k]).pvalue)
-        except ValueError:                       # identical utilities
-            stats[f"p_vs_{k}"] = float("nan")
-    return ci, stats
+    u_win = {k: np.array([e.utility for e in v]) for k, v in runs.items()}
+
+    # Aggregate to participant level
+    participants = sorted(np.unique(subj))
+    u_part = {k: np.array([u_win[k][subj == s].mean() for s in participants])
+              for k in runs}
+
+    # Bootstrap CI and effect sizes over participants (not windows)
+    ci = {k: bootstrap_ci(v, n_boot=2000, seed=SEED) for k, v in u_part.items()}
+    stats = {
+        "d_vs_user":      cohens_d(u_part["LOA policy"], u_part["User-only"]),
+        "d_vs_autonomy":  cohens_d(u_part["LOA policy"], u_part["Autonomy-only"]),
+        "n_participants": len(participants),
+    }
+    return ci, stats, u_part
 
 
 def stress_tests(model, d, policy, out):
@@ -237,12 +248,18 @@ def main():
         from src.data_loader import ensure_db6_map
         ensure_db6_map(args.data_dir, subjects)
     print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects, args.n_channels)
+    # DB6 intentionally uses only 2 classes (Power + Lateral; no hook grasp exists).
+    K_MIN = {"DB2": K, "DB3": K, "DB6": K_DB6}
     for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6)):
         cnt = {CLASS_NAMES[c]: int((dd["y"] == c).sum()) for c in range(K)}
         print(f"{nm} windows per class: {cnt}")
-        if sum(v > 0 for v in cnt.values()) < K:
-            raise SystemExit(f"{nm}: fewer than {K} classes found after label mapping. Run --inspect and fix "
-                             f"LABEL_MAP in src/data_loader.py (or use --db6-map for DB6).")
+        n_found = sum(v > 0 for v in cnt.values())
+        if n_found < K_MIN[nm]:
+            raise SystemExit(f"{nm}: fewer than {K_MIN[nm]} classes found after label mapping. "
+                             f"Run --inspect and fix LABEL_MAP in src/data_loader.py "
+                             f"(or use --db6-map for DB6).")
+        if nm == "DB6" and n_found < K:
+            print(f"  DB6 note: using {n_found}/{K} classes (Hook not present in DB6 — expected).")
     tr, ca, te = split_db2(db2, args.split, args.n_test_subjects, args.n_cal_subjects)
     print(f"DB2 windows train={len(tr['y'])} cal={len(ca['y'])} test={len(te['y'])} | "
           f"DB3={len(db3['y'])} DB6={len(db6['y'])}")
@@ -267,8 +284,9 @@ def main():
         m2 = Fitted(dec_name, tr["X"], tr["y"], args.max_train)
         lo2, hi2, pol2, row, a2 = full_report("DB2", m2, ca, te, targets, args.threshold_method, out)
         rows.append(row); summary["DB2"] = dict(tau_low=lo2, tau_high=hi2)
-        ci, st = utility_stats(pol2, a2["conf"], a2["pred"], te["y"])
+        ci, st, up = utility_stats(pol2, a2["conf"], a2["pred"], te["y"], te["subj"])
         util_table["DB2 test"] = ci; util_rows.append(dict(condition="DB2 test", **st))
+        plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB2_test")
         summary["stress"] = stress_tests(m2, te, pol2, out)
 
         row, a3 = condition_row("DB3 transfer", m2, db3, pol2)
@@ -276,8 +294,9 @@ def main():
         plots.confusion(db3["y"], a3["pred"], out, "DB3_transfer")
         plots.calibration_curve(a3["conf"], a3["ok"], [lo2, hi2], targets, out, "DB3_transfer")
         plots.confidence_timeline(db3, a3["conf"], a3["ok"], a3["levels"], lo2, hi2, out, "DB3_transfer")
-        ci, st = utility_stats(pol2, a3["conf"], a3["pred"], db3["y"])
+        ci, st, up = utility_stats(pol2, a3["conf"], a3["pred"], db3["y"], db3["subj"])
         util_table["DB3 transfer"] = ci; util_rows.append(dict(condition="DB3 transfer", **st))
+        plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB3_transfer")
 
         m6 = Fitted(dec_name, tr6["X"], tr6["y"], args.max_train)
         lo6, hi6, pol6, row, a6 = full_report("DB6", m6, ca6, subset(db6, day6 > base_day), targets,
@@ -287,8 +306,9 @@ def main():
             dsub = subset(db6, day6 == dd)
             row, a = condition_row(f"DB6 day{dd}", m6, dsub, pol6)
             rows.append(row)
-            ci, st = utility_stats(pol6, a["conf"], a["pred"], dsub["y"])
+            ci, st, up = utility_stats(pol6, a["conf"], a["pred"], dsub["y"], dsub["subj"])
             util_table[f"DB6 day{dd}"] = ci; util_rows.append(dict(condition=f"DB6 day{dd}", **st))
+            plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB6_day{dd}")
 
         plots.level_summary(rows, out)
         plots.utility_bars(util_table, out, dec_name.upper())
