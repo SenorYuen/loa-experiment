@@ -39,21 +39,27 @@ def device_authority_share(log: List[WindowLog]) -> float:
 # ── Baselines ─────────────────────────────────────────────────────────────────
 
 def run_user_only(
+    pred_labels: np.ndarray,
     true_labels: np.ndarray,
     reward_correct: float = 1.0,
     cost_hold: float = -0.05,
 ) -> List[WindowLog]:
-    """L0 for every window: user drives all decisions (oracle user = always correct)."""
+    """L0 for every window: user drives all decisions using decoder-quality intent.
+    Correct windows score +1 − 0.05; wrong windows score 0 − 0.05 (user errors not
+    penalised with −2, but the workload cost still applies).
+    Use run_oracle() for the always-correct ceiling."""
     from src.policy import WindowLog, LEVEL_NAMES
     log = []
-    for i, y in enumerate(true_labels):
+    for i, (p, y) in enumerate(zip(pred_labels, true_labels)):
+        correct = bool(p == y)
+        util    = (reward_correct if correct else 0.0) + cost_hold
         log.append(WindowLog(
             window_idx=i, c=0.0, r=0.0,
             level=0, level_name=LEVEL_NAMES[0],
             action_source="user",
-            pred_label=int(y), true_label=int(y),
-            correct=True,
-            utility=reward_correct + cost_hold,
+            pred_label=int(p), true_label=int(y),
+            correct=correct,
+            utility=util,
         ))
     return log
 

@@ -119,7 +119,9 @@ class LOAPolicy:
 
             if level == 0:
                 action_source = "user"
-                correct       = True          # oracle user assumption
+                # Use decoder correctness at L0 — the user relies on their decoded
+                # intent with no device assistance (oracle user is the separate baseline).
+                correct       = bool(pred_labels[i] == true_labels[i])
             elif level == 2:
                 action_source = "blend"
                 correct       = bool(pred_labels[i] == true_labels[i])

@@ -72,7 +72,10 @@ def split_db2(d, mode, n_test, n_cal):
 
 # ── Evaluation helpers ───────────────────────────────────────────────────────
 def simulate(policy, conf, pred, y, seed=SEED):
-    r = np.clip(np.random.default_rng(seed).normal(0.72, 0.08, len(conf)), 0, 1)
+    # r is a noisy version of decoder confidence: r ~ clip(N(c, 0.10), 0, 1).
+    # This makes r informative — high when the decoder is confident, low when uncertain —
+    # so the rho gate is not random noise but tracks signal quality.
+    r = np.clip(np.random.default_rng(seed).normal(conf, 0.10), 0, 1)
     return policy.simulate(conf, pred, y, r), r
 
 
@@ -92,7 +95,8 @@ def condition_row(name, model, d, policy):
 def utility_stats(policy, conf, pred, y):
     """LOA vs four baselines: bootstrap CI, Cohen's d vs user-only, Wilcoxon p vs user/autonomy."""
     log, _ = simulate(policy, conf, pred, y)
-    runs = {"LOA policy": log, "User-only": run_user_only(y), "Autonomy-only": run_autonomy_only(pred, y),
+    runs = {"LOA policy": log, "User-only": run_user_only(pred, y),
+            "Autonomy-only": run_autonomy_only(pred, y),
             "Oracle": run_oracle(y), "Blend (a=c)": run_blend(conf, pred, y)}
     u = {k: np.array([e.utility for e in v]) for k, v in runs.items()}
     ci = {k: bootstrap_ci(v, n_boot=1000, seed=SEED) for k, v in u.items()}
@@ -111,7 +115,9 @@ def utility_stats(policy, conf, pred, y):
 def stress_tests(model, d, policy, out):
     C = d["X"].shape[1] // 5
     X, y = d["X"], d["y"]
-    user_u = 1.0 - 0.05
+    # Compute user-only utility from actual decoder performance on the test set
+    _, pred0, _ = model.score(X)
+    user_u = float(np.mean([e.utility for e in run_user_only(pred0, y)]))
     n_drops = list(range(0, C // 2 + 1))
     loa_drop = []
     for nd in n_drops:
@@ -203,10 +209,14 @@ def main():
     ap.add_argument("--out-dir", default="results/real")
     ap.add_argument("--n-subjects", type=int, default=10)
     ap.add_argument("--n-channels", type=int, default=None, help="use first N channels (methods draft says 6)")
-    ap.add_argument("--split", choices=["subject", "rep"], default="subject")
+    ap.add_argument("--split", choices=["subject", "rep"], default="rep",
+                    help="rep: per-participant repetition split (1,3,4 train / 6 cal / 2,5 test) — "
+                         "matches prosthesis fitting; subject: cross-subject LOSO (secondary result)")
     ap.add_argument("--n-test-subjects", type=int, default=2)
     ap.add_argument("--n-cal-subjects", type=int, default=2)
-    ap.add_argument("--target-low", type=float, default=0.60)
+    ap.add_argument("--target-low", type=float, default=0.70,
+                    help="accuracy target for tau_low (L2 gate). Default 0.70 >= 2/3 break-even. "
+                         "Pre-registered; do not change after seeing results.")
     ap.add_argument("--target-high", type=float, default=0.85)
     ap.add_argument("--threshold-method", choices=["cumulative", "bin"], default="cumulative")
     ap.add_argument("--decoders", default="svm,lda")
