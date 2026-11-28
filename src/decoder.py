@@ -36,7 +36,9 @@ class EMGDecoder:
 
     def _base(self):
         if self.model_type == "lda":
-            return LinearDiscriminantAnalysis()
+            # Use shrinkage LDA for high-dimensional EMG data (40 channels × 4 features = 160 dims).
+            # Shrinkage regularises the covariance matrix, improving generalisation on small samples.
+            return LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto")
         if self.model_type == "svm":
             return SVC(kernel="rbf", C=self.C, probability=True,
                        class_weight=self.class_weight, random_state=self.random_state)
