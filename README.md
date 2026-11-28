@@ -69,7 +69,7 @@ python3 run_experiment.py --data-dir data --out-dir results/real
 
 **Output structure:**
 ```
-results/real/
+results/real/<UTC timestamp>/
 ├── lda/                                     ← results for LDA decoder
 │   ├── DB2_01_confusion.png                 ← DB2 test confusion matrix
 │   ├── DB2_04_calibration_curve.png         ← where τ_low, τ_high are set
@@ -88,6 +88,9 @@ results/real/
 │   └── thresholds.json                      ← τ_low, τ_high, ρ used
 └── svm/                                     ← identical structure for SVM decoder
 ```
+Each invocation creates a new timestamped directory under `--out-dir`, so previous
+results are preserved. Progress bars report dataset loading, decoder stages,
+per-subject/file loading, stress-test conditions, and DB6 day-by-day evaluation.
 
 **Prerequisites:**
 - Download NinaPro DB2, DB3, DB6 from https://ninapro.hevs.ch/ (requires free registration)
