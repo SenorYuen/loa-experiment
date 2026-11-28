@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-End-to-end LoA experiment on NinaPro DB2 / DB3 / DB6 (10 participants each).
+End-to-end LoA experiment on NinaPro DB2 (40), DB3 (11), and DB6 (10 participants).
 
   python run_experiment.py --data-dir data --out-dir results/real
 
 Pipeline
-  1. Unzip DB{2,3,6}_s{1..10}.zip, window (200 ms), Hudgins features, Power/Lateral/Hook labels.
+  1. Load DB2 subjects 1-40, DB3 subjects 1-11, and DB6 subjects 1-10; window and extract features.
   2. DB2: train / calibration / test split BY PARTICIPANT (default) or by repetition.
      Decoder -> confidence c = max class probability.
   3. Calibration curve on the CALIBRATION split -> tau_low, tau_high at the accuracy targets.
@@ -25,7 +25,6 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import wilcoxon
 from sklearn.preprocessing import StandardScaler
-from tqdm import tqdm
 
 from src import plots
 from src.calibration import assign_loa, ece, threshold_for
@@ -133,7 +132,7 @@ def stress_tests(model, d, policy, out):
     user_u = float(np.mean([e.utility for e in run_user_only(pred0, y)]))
     n_drops = list(range(0, C // 2 + 1))
     loa_drop = []
-    for nd in tqdm(n_drops, desc="Channel dropout", unit="level", leave=False):
+    for nd in n_drops:
         vals = []
         for rep in range(5 if nd else 1):
             Xp = X.copy()
@@ -146,7 +145,7 @@ def stress_tests(model, d, policy, out):
                        "Stress test A: channel dropout", out, "STRESS_A_dropout")
     scales = [1.0, 0.75, 0.5, 0.25]
     loa_amp = []
-    for s in tqdm(scales, desc="Amplitude scaling", unit="scale", leave=False):
+    for s in scales:
         Xp = X.copy()
         for j in (0, 1, 2):                      # MAV, RMS, WL scale with amplitude
             Xp[:, j * C:(j + 1) * C] *= s
@@ -191,14 +190,15 @@ def full_report(tag, model, cal, test, targets, method, out):
     return lo, hi, policy, row, a
 
 
-def inspect(root, subjects):
+def inspect(root, subjects_by_db):
     from src.data_loader import find_files, load_mat, LABEL_MAP
     for db in ("DB2", "DB3", "DB6"):
+        subjects = subjects_by_db[db]
         print(f"\n=== {db} ===")
         for s_ in subjects:
             fl = find_files(db, s_, root)
             print(f"subject {s_}: {len(fl)} file(s)" + (f" e.g. {fl[0][0]}" if fl else "  <-- NOT FOUND"))
-        fl = find_files(db, subjects[0], root)
+        fl = find_files(db, subjects[0], root) if subjects else []
         if fl:
             emg, lab, rep = load_mat(fl[0][0])
             u, c = np.unique(lab, return_counts=True)
@@ -215,10 +215,18 @@ def write_csv(path, rows):
 
 
 def create_run_dir(out_dir):
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    run_dir = Path(out_dir) / timestamp
-    run_dir.mkdir(parents=True, exist_ok=False)
-    return run_dir
+    suffix = 0
+    while True:
+        run_name = timestamp if suffix == 0 else f"{timestamp}-{suffix:02d}"
+        run_dir = root / run_name
+        try:
+            run_dir.mkdir(exist_ok=False)
+            return run_dir
+        except FileExistsError:
+            suffix += 1
 
 
 def main():
@@ -227,8 +235,12 @@ def main():
     ap.add_argument("--db6-map", default=None, help='override DB6 grasp->class map, e.g. "1:0,4:0,2:1,5:2" (0 Power,1 Lateral,2 Hook)')
     ap.add_argument("--inspect", action="store_true", help="list files + label counts found, then exit")
     ap.add_argument("--out-dir", default="results/real",
-                    help="root directory for results; each run is saved in a new timestamped subdirectory")
-    ap.add_argument("--n-subjects", type=int, default=10)
+                    help="root directory for results; each run gets a new UTC-timestamped subdirectory")
+    ap.add_argument("--n-db2-subjects", type=int, default=40)
+    ap.add_argument("--n-db3-subjects", type=int, default=11)
+    ap.add_argument("--n-db6-subjects", type=int, default=10)
+    ap.add_argument("--n-subjects", type=int, default=None,
+                    help="legacy override: use this subject count for DB2, DB3, and DB6")
     ap.add_argument("--n-channels", type=int, default=None, help="use first N channels (methods draft says 6)")
     ap.add_argument("--split", choices=["subject", "rep"], default="rep",
                     help="rep: per-participant repetition split (1,3,4 train / 6 cal / 2,5 test) — "
@@ -244,7 +256,17 @@ def main():
     ap.add_argument("--max-train", type=int, default=9000)
     args = ap.parse_args()
 
-    subjects = list(range(1, args.n_subjects + 1))
+    if args.n_subjects is not None:
+        subject_counts = {db: args.n_subjects for db in ("DB2", "DB3", "DB6")}
+    else:
+        subject_counts = {
+            "DB2": args.n_db2_subjects,
+            "DB3": args.n_db3_subjects,
+            "DB6": args.n_db6_subjects,
+        }
+    if any(count < 1 for count in subject_counts.values()):
+        ap.error("subject counts must be at least 1")
+    subjects = {db: list(range(1, count + 1)) for db, count in subject_counts.items()}
     if args.db6_map:
         from src.data_loader import LABEL_MAP
         LABEL_MAP["DB6"] = {int(a): int(b) for a, b in (kv.split(":") for kv in args.db6_map.split(","))}
@@ -252,14 +274,12 @@ def main():
     if args.inspect:
         inspect(args.data_dir, subjects)
         return
-    datasets = {}
-    for nm in tqdm(("DB2", "DB3", "DB6"), desc="Loading datasets", unit="dataset"):
-        tqdm.write(f"Loading {nm}")
-        if nm == "DB6" and not args.db6_map:
-            from src.data_loader import ensure_db6_map
-            ensure_db6_map(args.data_dir, subjects)
-        datasets[nm] = load_db(nm, args.data_dir, subjects, args.n_channels)
-    db2, db3, db6 = datasets["DB2"], datasets["DB3"], datasets["DB6"]
+    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects["DB2"], args.n_channels)
+    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects["DB3"], args.n_channels)
+    if not args.db6_map:
+        from src.data_loader import ensure_db6_map
+        ensure_db6_map(args.data_dir, subjects["DB6"])
+    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects["DB6"], args.n_channels)
     # DB6 intentionally uses only 2 classes (Power + Lateral; no hook grasp exists).
     K_MIN = {"DB2": K, "DB3": K, "DB6": K_DB6}
     for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6)):
@@ -288,15 +308,13 @@ def main():
     targets = (args.target_low, args.target_high)
 
     run_dir = create_run_dir(args.out_dir)
-    print(f"\nSaving this run to {run_dir}")
-    decoder_progress = tqdm(args.decoders.split(","), desc="Decoder workflows", unit="decoder")
-    for dec_name in decoder_progress:
+    print(f"\nWriting this run to {run_dir}")
+    for dec_name in args.decoders.split(","):
         out = run_dir / dec_name
         out.mkdir(parents=True, exist_ok=True)
-        tqdm.write(f"\n===== decoder: {dec_name.upper()} =====")
+        print(f"\n===== decoder: {dec_name.upper()} =====")
         rows, util_rows, summary, util_table = [], [], {}, {}
 
-        decoder_progress.set_postfix_str("DB2 train/evaluation")
         m2 = Fitted(dec_name, tr["X"], tr["y"], args.max_train)
         lo2, hi2, pol2, row, a2 = full_report("DB2", m2, ca, te, targets, args.threshold_method, out)
         rows.append(row); summary["DB2"] = dict(tau_low=lo2, tau_high=hi2)
@@ -305,7 +323,6 @@ def main():
         plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB2_test")
         summary["stress"] = stress_tests(m2, te, pol2, out)
 
-        decoder_progress.set_postfix_str("DB3 transfer")
         row, a3 = condition_row("DB3 transfer", m2, db3, pol2)
         rows.append(row)
         plots.confusion(db3["y"], a3["pred"], out, "DB3_transfer")
@@ -315,14 +332,11 @@ def main():
         util_table["DB3 transfer"] = ci; util_rows.append(dict(condition="DB3 transfer", **st))
         plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB3_transfer")
 
-        decoder_progress.set_postfix_str("DB6 train/evaluation")
         m6 = Fitted(dec_name, tr6["X"], tr6["y"], args.max_train)
         lo6, hi6, pol6, row, a6 = full_report("DB6", m6, ca6, subset(db6, day6 > base_day), targets,
                                               args.threshold_method, out)
         rows.append(row); summary["DB6"] = dict(tau_low=lo6, tau_high=hi6)
-        decoder_progress.set_postfix_str("DB6 per-day evaluation")
-        test_days = sorted(set(day6[day6 > base_day]))
-        for dd in tqdm(test_days, desc=f"{dec_name.upper()} DB6 days", unit="day", leave=False):
+        for dd in sorted(set(day6[day6 > base_day])):
             dsub = subset(db6, day6 == dd)
             row, a = condition_row(f"DB6 day{dd}", m6, dsub, pol6)
             rows.append(row)
@@ -330,11 +344,15 @@ def main():
             util_table[f"DB6 day{dd}"] = ci; util_rows.append(dict(condition=f"DB6 day{dd}", **st))
             plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB6_day{dd}")
 
-        decoder_progress.set_postfix_str("saving reports")
         plots.level_summary(rows, out)
         plots.utility_bars(util_table, out, dec_name.upper())
         summary["targets"] = dict(low=targets[0], high=targets[1], method=args.threshold_method, rho=RHO,
                                   split=args.split, n_channels=args.n_channels)
+        summary["subject_ids"] = {
+            nm: sorted(np.unique(dd["subj"]).astype(int).tolist())
+            for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6))
+        }
+        summary["run_timestamp_utc"] = run_dir.name
         json.dump(summary, open(out / "thresholds.json", "w"), indent=2)
         write_csv(out / "results_table.csv", rows)
         flat = []
@@ -345,13 +363,13 @@ def main():
             r.update(next(x for x in util_rows if x["condition"] == cond))
             flat.append(r)
         write_csv(out / "utility_table.csv", flat)
-        tqdm.write("\ncondition, n, accuracy, mean_conf, ece, utility, frac L0/L2/L3, acc L0/L2/L3")
+        print("\ncondition, n, accuracy, mean_conf, ece, utility, frac L0/L2/L3, acc L0/L2/L3")
         for r in rows:
-            tqdm.write(f"{r['condition']:<14} n={r['n']:<6} acc={r['accuracy']:.3f} conf={r['mean_conf']:.3f} "
-                       f"ece={r['ece']:.3f} util={r['mean_utility']:.3f} | "
-                       f"{r['frac_L0']:.2f}/{r['frac_L2']:.2f}/{r['frac_L3']:.2f} | "
-                       f"{r['acc_L0']:.2f}/{r['acc_L2']:.2f}/{r['acc_L3']:.2f}")
-        tqdm.write(f"Outputs in {out}/")
+            print(f"{r['condition']:<14} n={r['n']:<6} acc={r['accuracy']:.3f} conf={r['mean_conf']:.3f} "
+                  f"ece={r['ece']:.3f} util={r['mean_utility']:.3f} | "
+                  f"{r['frac_L0']:.2f}/{r['frac_L2']:.2f}/{r['frac_L3']:.2f} | "
+                  f"{r['acc_L0']:.2f}/{r['acc_L2']:.2f}/{r['acc_L3']:.2f}")
+        print(f"Outputs in {out}/")
 
 
 if __name__ == "__main__":

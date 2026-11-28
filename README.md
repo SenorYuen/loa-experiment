@@ -59,13 +59,17 @@ python3 run_experiment.py --data-dir data --out-dir results/real
 ```
 
 **What it does:**
-1. Loads DB2 (10 subjects), DB3 (11 subjects), DB6 (10 subjects)
+1. Loads DB2 (40 subjects), DB3 (11 subjects), DB6 (10 subjects) by default
 2. **DB2 primary experiment:** Trains LDA and SVM decoders using per-participant repetitions (reps 1,3,4 train / rep 6 calibrate / reps 2,5 test)
 3. Sets τ_low and τ_high thresholds on DB2 calibration data (from accuracy targets: 70% and 85%)
 4. Evaluates LOA policy + 4 baselines on DB2 test data
 5. **DB3 transfer test:** Runs DB2 model and thresholds on all DB3 windows (do thresholds generalize to amputees?)
 6. **DB6 stress test:** Trains separate decoder on DB6, tests over 5 days (simulates electrode drift and fatigue)
 7. Generates confusion matrices, calibration curves, per-participant utility dot plots, stress test curves, results tables
+
+Subject counts can be adjusted with `--n-db2-subjects`, `--n-db3-subjects`,
+and `--n-db6-subjects`. The legacy `--n-subjects` option overrides all three.
+The run summary records the subject IDs actually loaded for each dataset.
 
 **Output structure:**
 ```
@@ -88,9 +92,8 @@ results/real/<UTC timestamp>/
 │   └── thresholds.json                      ← τ_low, τ_high, ρ used
 └── svm/                                     ← identical structure for SVM decoder
 ```
-Each invocation creates a new timestamped directory under `--out-dir`, so previous
-results are preserved. Progress bars report dataset loading, decoder stages,
-per-subject/file loading, stress-test conditions, and DB6 day-by-day evaluation.
+Each pipeline invocation creates a new UTC-timestamped directory under `--out-dir`,
+preserving previous runs instead of overwriting them.
 
 **Prerequisites:**
 - Download NinaPro DB2, DB3, DB6 from https://ninapro.hevs.ch/ (requires free registration)
@@ -155,11 +158,11 @@ Note: Notebooks only load DB2. For the full three-dataset experiment, use `run_e
 | Aspect | Full experiment (`run_experiment.py`) | Quick proof-of-concept (notebooks) |
 |--------|---------------------------------------|-----------------------------------|
 | **Datasets used** | All three: DB2, DB3, DB6 | DB2 only (each notebook does its own synthetic gen) |
-| **Data source** | Real NinaPro (10+11+10 subjects, 100k+ windows) | Synthetic Gaussian mixture (2 subjects, ~1k windows) |
+| **Data source** | Real NinaPro (40+11+10 subjects, 100k+ windows) | Synthetic Gaussian mixture (2 subjects, ~1k windows) |
 | **Purpose** | Reproduce paper results for submission | Quick iteration, debugging, understanding code |
 | **Training** | Per-participant repetition split (prosthesis-realistic) | 50/50 train/test split on synthetic data |
 | **Runtime** | 10–30 min | 1–2 min |
-| **Validation** | Per-participant bootstrap CIs (n=23), Cohen's d, Wilcoxon | Window-level CIs, synthetic-only |
+| **Validation** | Per-participant bootstrap CIs, Cohen's d, Wilcoxon | Window-level CIs, synthetic-only |
 | **Stress tests** | Real DB6 electrode drift over 5 days | Simulated on synthetic data (not real) |
 | **Outputs** | 100+ publication-quality PNG figures + CSV tables | Minimal plots + .npy arrays |
 | **Reproducibility** | Rubric item #7 (Methods section coverage) | For development only |

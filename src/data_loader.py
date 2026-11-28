@@ -2,7 +2,7 @@
 NinaPro loader: unzip -> find .mat files -> window -> Hudgins features.
 
 Zip naming expected (any folder, searched recursively):
-    DB2_s1.zip ... DB2_s10.zip,  DB3_s1.zip ... DB3_s10.zip,  DB6_s1.zip ... DB6_s10.zip
+    DB2_s1.zip ... DB2_s40.zip,  DB3_s1.zip ... DB3_s11.zip,  DB6_s1.zip ... DB6_s10.zip
 
 Files used inside the zips:
     DB2 / DB3 : S{n}_E2_A1.mat          (Exercise 2 = 23 grasps)
@@ -19,7 +19,6 @@ import numpy as np
 import scipy.io as sio
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import butter, filtfilt
-from tqdm import tqdm
 
 FS = 2000
 WIN = int(0.200 * FS)        # 200 ms decision window
@@ -70,7 +69,7 @@ def extract_zips(zip_dir, out_dir):
     """Extract every DB*_s*.zip found under zip_dir into out_dir/DBx/s{n}/ (skips done ones)."""
     zip_dir, out_dir = Path(zip_dir), Path(out_dir)
     found = sorted(zip_dir.rglob("DB*_s*.zip"))
-    for z in tqdm(found, desc="Extracting archives", unit="archive"):
+    for z in found:
         m = re.match(r"(DB\d+)_s(\d+)", z.stem, re.I)
         if not m:
             continue
@@ -78,7 +77,7 @@ def extract_zips(zip_dir, out_dir):
         if dest.exists() and any(dest.rglob("*.mat")):
             continue
         dest.mkdir(parents=True, exist_ok=True)
-        tqdm.write(f"  extracting {z.name}")
+        print(f"  extracting {z.name}")
         with zipfile.ZipFile(z) as zf:
             zf.extractall(dest)
         for _ in range(2):                       # zips nested inside zips
@@ -196,12 +195,12 @@ def subset(d, mask):
 
 def load_db(db, root, subjects, n_channels=None):
     parts = []
-    for s in tqdm(subjects, desc=f"{db} subjects", unit="subject", leave=False):
+    for s in subjects:
         files = find_files(db, s, root)
         if not files:
             warnings.warn(f"{db} subject {s}: no matching .mat files found")
-        for p, sess in tqdm(files, desc=f"{db} s{s}", unit="file", leave=False):
-            tqdm.write(f"  {db} s{s}: {p.name}")
+        for p, sess in files:
+            print(f"  {db} s{s}: {p.name}")
             parts.append(window_file(p, db, s, sess, n_channels))
     return concat(parts)
 
@@ -224,9 +223,8 @@ def ensure_db6_map(root, subjects, K=3):
     _, lab, _ = load_mat(found)
     present = [int(v) for v in np.unique(lab[lab > 0])]
     covered = {LABEL_MAP["DB6"][v] for v in present if v in LABEL_MAP["DB6"]}
-    tqdm.write(f"DB6 labels present in {found.name}: {present}; current map covers classes {sorted(covered)}")
+    print(f"DB6 labels present in {found.name}: {present}; current map covers classes {sorted(covered)}")
     if len(covered) < K:
         new = {v: i for i, v in enumerate(present[:K])}
-        tqdm.write(f"  !! DB6 map covers <{K} classes -> using {new} (grasp A/B/C). "
-                   "Override with --db6-map if you know the real grips.")
+        print(f"  !! DB6 map covers <{K} classes -> using {new} (grasp A/B/C). Override with --db6-map if you know the real grips.")
         LABEL_MAP["DB6"] = new

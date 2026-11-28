@@ -10,7 +10,6 @@ dependencies = [
     "pandas>=1.5",
     "scikit-learn>=1.2",
     "scipy>=1.9",
-    "tqdm>=4.66",
 ]
 
 [tool.uv]
