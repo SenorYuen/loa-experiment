@@ -1,7 +1,6 @@
 """All figures for the LoA experiment."""
 import numpy as np
 from sklearn.metrics import auc, confusion_matrix, precision_recall_fscore_support, roc_curve
-from sklearn.preprocessing import label_binarize
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -48,16 +47,27 @@ def per_class_prf(y, pred, outdir, tag):
 
 
 def roc_ovr(y, proba, outdir, tag):
-    yb = label_binarize(y, classes=range(K))
+    y = np.asarray(y)
+    proba = np.asarray(proba)
+    if proba.ndim != 2 or proba.shape[1] != K:
+        raise ValueError(f"Expected probability scores with {K} class columns, got shape {proba.shape}")
     fig, ax = plt.subplots(figsize=(5, 4.5))
+    curves = 0
     for k in range(K):
-        if yb[:, k].sum() == 0:
+        positive = y == k
+        if not positive.any() or positive.all():
             continue
-        fpr, tpr, _ = roc_curve(yb[:, k], proba[:, k])
+        fpr, tpr, _ = roc_curve(positive, proba[:, k])
         ax.plot(fpr, tpr, label=f"{CLASS_NAMES[k]} (AUC {auc(fpr, tpr):.3f})")
+        curves += 1
     ax.plot([0, 1], [0, 1], "k--", lw=.8)
     ax.set_xlabel("False positive rate"); ax.set_ylabel("True positive rate")
-    ax.set_title(f"One-vs-rest ROC - {tag}"); ax.legend(loc="lower right")
+    ax.set_title(f"One-vs-rest ROC - {tag}")
+    if curves:
+        ax.legend(loc="lower right")
+    else:
+        ax.text(.5, .5, "ROC undefined: test data contains only one class",
+                ha="center", va="center", transform=ax.transAxes)
     _save(fig, outdir, f"{tag}_03_roc_ovr")
 
 

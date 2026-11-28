@@ -168,8 +168,8 @@ def stress_tests(model, d, policy, out):
 def full_report(tag, model, cal, test, targets, method, out):
     _, _, cconf = model.score(cal["X"])
     cok = model.score(cal["X"])[1] == cal["y"]
-    lo = threshold_for(cconf, cok, targets[0], method)
-    hi = max(threshold_for(cconf, cok, targets[1], method), lo)
+    lo = threshold_for(cconf, cok, targets[0], method, k=K)
+    hi = max(threshold_for(cconf, cok, targets[1], method, k=K), lo)
     print(f"[{tag}] tau_low={lo:.3f} (target {targets[0]:.0%})  tau_high={hi:.3f} (target {targets[1]:.0%})")
     if not (np.isfinite(lo) and np.isfinite(hi)):
         print(f"[{tag}] WARNING: target accuracy never reached on calibration split -> level unreachable.")
