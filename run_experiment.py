@@ -254,6 +254,9 @@ def main():
     ap.add_argument("--threshold-method", choices=["cumulative", "bin"], default="cumulative")
     ap.add_argument("--decoders", default="svm,lda")
     ap.add_argument("--max-train", type=int, default=9000)
+    ap.add_argument("--feature-type", choices=["hudgins", "mav_only"], default="hudgins",
+                    help="Feature extraction: 'hudgins' (5 features per channel, default), "
+                         "'mav_only' (MAV only, reduced dimensionality, potentially less noise)")
     args = ap.parse_args()
 
     if args.n_subjects is not None:
@@ -274,12 +277,12 @@ def main():
     if args.inspect:
         inspect(args.data_dir, subjects)
         return
-    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects["DB2"], args.n_channels)
-    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects["DB3"], args.n_channels)
+    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects["DB2"], args.n_channels, feature_type=args.feature_type)
+    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects["DB3"], args.n_channels, feature_type=args.feature_type)
     if not args.db6_map:
         from src.data_loader import ensure_db6_map
         ensure_db6_map(args.data_dir, subjects["DB6"])
-    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects["DB6"], args.n_channels)
+    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects["DB6"], args.n_channels, feature_type=args.feature_type)
     # DB6 intentionally uses only 2 classes (Power + Lateral; no hook grasp exists).
     K_MIN = {"DB2": K, "DB3": K, "DB6": K_DB6}
     for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6)):

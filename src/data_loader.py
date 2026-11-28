@@ -159,7 +159,26 @@ def hudgins(w, thr):
     return np.concatenate([mav, rms, wl, zc, ssc], axis=1).astype(np.float32)
 
 
-def window_file(path, db, subj, sess, n_channels=None):
+def hudgins_mav_only(w, thr):
+    """w: (n, C, WIN) -> (n, C) = [MAV only], each block C channels long.
+    
+    Simplified feature set using only Mean Absolute Value (MAV).
+    MAV is the most robust feature (least noise), and other features often add noise.
+    Expected: comparable or slightly better accuracy, with 5x fewer dimensions and faster training.
+    """
+    mav = np.abs(w).mean(-1)
+    return mav.astype(np.float32)
+
+
+def window_file(path, db, subj, sess, n_channels=None, feature_type="hudgins"):
+    """Extract features from EMG data.
+    
+    Parameters
+    ----------
+    feature_type : str, default "hudgins"
+        "hudgins"     - Full 5-feature set (MAV, RMS, WL, ZC, SSC) → 5*C dims
+        "mav_only"    - Mean Absolute Value only (most robust) → C dims
+    """
     label_map, offset = LABEL_MAP[db], LABEL_OFFSET[db]
     emg, lab, rep = load_mat(path)
     if n_channels:
@@ -175,10 +194,14 @@ def window_file(path, db, subj, sess, n_channels=None):
     starts, lw = starts[ok], lw[ok]
     if len(starts) == 0:
         return None
+    
+    # Select feature extraction function
+    feature_fn = hudgins_mav_only if feature_type == "mav_only" else hudgins
+    
     feats = []
     for i in range(0, len(starts), 800):
         idx = starts[i:i + 800][:, None] + np.arange(WIN)[None, :]
-        feats.append(hudgins(emg[idx].transpose(0, 2, 1), thr))
+        feats.append(feature_fn(emg[idx].transpose(0, 2, 1), thr))
     y = np.array([label_map[v] for v in lw[:, 0]])
     return dict(X=np.vstack(feats), y=y, subj=np.full(len(y), subj),
                 rep=rep[starts], sess=np.full(len(y), sess), t=starts / FS)
@@ -195,7 +218,7 @@ def subset(d, mask):
     return {k: v[mask] for k, v in d.items()}
 
 
-def load_db(db, root, subjects, n_channels=None):
+def load_db(db, root, subjects, n_channels=None, feature_type="hudgins"):
     parts = []
     for s in subjects:
         files = find_files(db, s, root)
@@ -203,7 +226,7 @@ def load_db(db, root, subjects, n_channels=None):
             warnings.warn(f"{db} subject {s}: no matching .mat files found")
         for p, sess in files:
             print(f"  {db} s{s}: {p.name}")
-            parts.append(window_file(p, db, s, sess, n_channels))
+            parts.append(window_file(p, db, s, sess, n_channels, feature_type=feature_type))
     return concat(parts)
 
 
