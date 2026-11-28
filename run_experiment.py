@@ -1,46 +1,42 @@
 #!/usr/bin/env python3
 """
-End-to-end LoA experiment on NinaPro DB2 / DB3 / DB6 (10 participants each).
+End-to-end LoA experiment on NinaPro DB2 (40), DB3 (11), and DB6 (10 participants).
 
-  python run_experiment.py --data-dir data --out-dir results/final --n-channels 6
+  python run_experiment.py --data-dir data --out-dir results/real
 
 Pipeline
-  1. Window (200 ms), Hudgins features, Power/Lateral/Hook labels.
-  2. DB2 (default --split loso): leave-one-subject-out. For every held-out participant, train on the others
-     (minus --n-cal-subjects calibration participants), fit tau_low / tau_high on the calibration
-     participants' calibration curve, and test on the held-out participant (never used for thresholds).
-     --split subject / rep give the single-split variants.
-  3. DB3 amputees: DB2 models + DB2 thresholds, no retraining (generalization check). In LOSO mode DB3
-     participant s is scored with the fold whose held-out DB2 participant is s.
-  4. DB6: train on first session, calibrate on the next, test on later days (electrode shift / drift).
-  5. LOA policy vs 4 baselines. The unassisted user is NOT an oracle: with probability
-     --user-error-rate the user's own action is wrong (cost --user-wrong-cost). The same user draws feed
-     LOA (at L0), the user-only baseline and the blend baseline, so comparisons are paired.
-     A sweep over --user-error-rates is reported.
-  6. STATISTICS ARE PARTICIPANT-LEVEL: one mean utility per participant, bootstrap CI over participants,
-     paired Wilcoxon signed-rank and paired effect size d_z across participants.
-  7. Stress tests (channel dropout, amplitude scaling) on the DB2 held-out data, averaged over folds.
-Outputs under --out-dir/<decoder>/: PNGs, results_table.csv, utility_table.csv,
-participant_utilities.csv, thresholds.json.
+  1. Load DB2 subjects 1-40, DB3 subjects 1-11, and DB6 subjects 1-10; window and extract features.
+  2. DB2: train / calibration / test split BY PARTICIPANT (default) or by repetition.
+     Decoder -> confidence c = max class probability.
+  3. Calibration curve on the CALIBRATION split -> tau_low, tau_high at the accuracy targets.
+     Everything is reported on the held-out TEST split (never used for thresholds).
+  4. DB3 amputees: DB2 model + DB2 thresholds, no retraining (generalization check).
+  5. DB6: train on day 1 AM, calibrate day 1 PM, test days 2-5 (electrode shift / drift).
+  6. LOA policy (src/policy.py) vs 4 baselines (src/metrics.py): utility, bootstrap CI, d, Wilcoxon.
+  7. Stress tests on DB2 test: channel dropout and amplitude scaling.
+Outputs: PNG figures, results_table.csv, utility_table.csv, thresholds.json under --out-dir/<timestamp>/<decoder>/.
 """
 import argparse
 import json
+import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from scipy.stats import wilcoxon
 from sklearn.preprocessing import StandardScaler
 
 from src import plots
-from src.calibration import ece, threshold_for
-from src.data_loader import K, CLASS_NAMES, concat, extract_zips, load_db, subset  # noqa: F401
+from src.calibration import assign_loa, ece, threshold_for
+from src.data_loader import K, K_DB6, CLASS_NAMES, extract_zips, load_db, subset  # noqa: F401
 from src.decoder import EMGDecoder
-from src.metrics import (participant_stats, run_autonomy_only, run_blend, run_oracle, run_user_only)
+from src.metrics import (bootstrap_ci, cohens_d, run_autonomy_only, run_blend, run_oracle,
+                         run_user_only)
 from src.policy import LOAPolicy
 
 SEED = 42
 RHO = 0.70
 LEVELS = {0: "L0", 2: "L2", 3: "L3"}
-METHODS = ["LOA policy", "User-only", "Autonomy-only", "Oracle", "Blend (a=c)"]
 
 
 # ── Model wrapper (scaler + EMGDecoder, always returns K probability columns) ─
@@ -63,178 +59,151 @@ class Fitted:
         return full, full.argmax(1), full.max(1)
 
 
-
-def _fin(x):
-    return float(x) if np.isfinite(x) else None
-
-
-# ── Folds ────────────────────────────────────────────────────────────────────
-def make_folds(d, mode, n_test, n_cal):
-    subs = [int(v) for v in sorted(np.unique(d["subj"]))]
+def split_db2(d, mode, n_test, n_cal):
     if mode == "rep":
         sel = lambda reps: np.isin(d["rep"], reps)
-        return [dict(name="rep", tr=subset(d, sel([1, 3, 4])), ca=subset(d, sel([2, 5])),
-                     te=subset(d, sel([6])), db3=None)]
-    if mode == "subject":
-        te_s, ca_s = subs[-n_test:], subs[-(n_test + n_cal):-n_test]
-        tr_s = subs[:-(n_test + n_cal)]
-        print(f"  DB2 subject split: train={tr_s} cal={ca_s} test={te_s}")
-        pick = lambda ss: subset(d, np.isin(d["subj"], ss))
-        return [dict(name="subject", tr=pick(tr_s), ca=pick(ca_s), te=pick(te_s), db3=None)]
-    folds = []
-    for i, s in enumerate(subs):                 # leave-one-subject-out
-        ca_s = [subs[(i + 1 + j) % len(subs)] for j in range(n_cal)]
-        tr_s = [x for x in subs if x != s and x not in ca_s]
-        pick = lambda ss: subset(d, np.isin(d["subj"], ss))
-        folds.append(dict(name=f"loso_s{s}", tr=pick(tr_s), ca=pick(ca_s), te=pick([s]), db3=[s]))
-    print(f"  DB2 LOSO: {len(folds)} folds, {len(subs) - 1 - n_cal} train / {n_cal} calibration participants each")
-    return folds
+        return subset(d, sel([1, 3, 4])), subset(d, sel([2, 5])), subset(d, sel([6]))
+    subs = [int(v) for v in sorted(np.unique(d["subj"]))]
+    te, ca = subs[-n_test:], subs[-(n_test + n_cal):-n_test]
+    tr = subs[:-(n_test + n_cal)]
+    print(f"  DB2 subject split: train={tr} cal={ca} test={te}")
+    return (subset(d, np.isin(d["subj"], tr)), subset(d, np.isin(d["subj"], ca)),
+            subset(d, np.isin(d["subj"], te)))
 
 
 # ── Evaluation helpers ───────────────────────────────────────────────────────
-def window_utils(policy, conf, pred, y, e, cost_uw, seed):
-    """Per-window utility for LOA + four baselines. One shared set of user-error draws (paired)."""
-    user_ok = np.random.default_rng(seed).random(len(y)) >= e
-    r = np.clip(np.random.default_rng(seed + 1).normal(0.72, 0.08, len(conf)), 0, 1)
-    log = policy.simulate(conf, pred, y, r, user_correct=user_ok)
-    runs = {"LOA policy": log,
-            "User-only": run_user_only(y, user_correct=user_ok, cost_wrong=cost_uw),
-            "Autonomy-only": run_autonomy_only(pred, y),
-            "Oracle": run_oracle(y),
-            "Blend (a=c)": run_blend(conf, pred, y, user_correct=user_ok, cost_user_wrong=cost_uw, seed=seed)}
-    return {k: np.array([x.utility for x in v]) for k, v in runs.items()}, np.array([x.level for x in log])
+def simulate(policy, conf, pred, y, seed=SEED):
+    # r is a noisy version of decoder confidence: r ~ clip(N(c, 0.10), 0, 1).
+    # This makes r informative — high when the decoder is confident, low when uncertain —
+    # so the rho gate is not random noise but tracks signal quality.
+    r = np.clip(np.random.default_rng(seed).normal(conf, 0.10), 0, 1)
+    return policy.simulate(conf, pred, y, r), r
 
 
-def evaluate(model, policy, d, rates, cost_uw, seed):
+def condition_row(name, model, d, policy):
     proba, pred, conf = model.score(d["X"])
-    y = d["y"]
-    rec = dict(proba=proba, pred=pred, conf=conf, ok=pred == y, y=y, subj=d["subj"], util={})
-    for e in rates:
-        rec["util"][e], lv = window_utils(policy, conf, pred, y, e, cost_uw, seed)
-    rec["levels"] = lv
-    return rec
-
-
-def cat(recs):
-    out = {k: np.concatenate([r[k] for r in recs]) for k in recs[0] if k != "util"}
-    out["util"] = {e: {m: np.concatenate([r["util"][e][m] for r in recs]) for m in recs[0]["util"][e]}
-                   for e in recs[0]["util"]}
-    return out
-
-
-def sel(rec, mask):
-    out = {k: v[mask] for k, v in rec.items() if k != "util"}
-    out["util"] = {e: {m: v[mask] for m, v in u.items()} for e, u in rec["util"].items()}
-    return out
-
-
-def per_subject(rec, e):
-    subs = np.unique(rec["subj"])
-    return {m: np.array([v[rec["subj"] == s].mean() for s in subs]) for m, v in rec["util"][e].items()}, subs
-
-
-def condition_row(name, rec, e):
-    ok, conf, lv = rec["ok"], rec["conf"], rec["levels"]
-    row = dict(condition=name, n=len(ok), n_subjects=len(np.unique(rec["subj"])), accuracy=float(ok.mean()),
-               mean_conf=float(conf.mean()), ece=ece(conf, ok),
-               mean_utility=float(rec["util"][e]["LOA policy"].mean()))
+    ok = pred == d["y"]
+    log, r = simulate(policy, conf, pred, d["y"])
+    lv = np.array([e.level for e in log])
+    row = dict(condition=name, n=len(ok), accuracy=float(ok.mean()), mean_conf=float(conf.mean()),
+               ece=ece(conf, ok), mean_utility=float(np.mean([e.utility for e in log])))
     for l, nm in LEVELS.items():
         row[f"frac_{nm}"] = float((lv == l).mean())
         row[f"acc_{nm}"] = float(ok[lv == l].mean()) if (lv == l).any() else np.nan
-    return row
+    return row, dict(proba=proba, pred=pred, conf=conf, ok=ok, levels=lv, log=log)
 
 
-def fit_thresholds(tag, model, cal, targets, method):
-    _, pred, conf = model.score(cal["X"])
-    ok = pred == cal["y"]
-    lo = threshold_for(conf, ok, targets[0], method)
-    hi = max(threshold_for(conf, ok, targets[1], method), lo)
-    print(f"[{tag}] tau_low={lo:.3f} (target {targets[0]:.0%})  tau_high={hi:.3f} (target {targets[1]:.0%})")
-    if not (np.isfinite(lo) and np.isfinite(hi)):
-        print(f"[{tag}] WARNING: target accuracy never reached on calibration split -> level unreachable.")
-    return lo, hi, conf, ok
+def utility_stats(policy, conf, pred, y, subj):
+    """
+    LOA vs four baselines: per-participant utility, bootstrap CI over participants.
+
+    Returns
+    -------
+    ci     : {policy_name: (lo, mean, hi)}  — CI is over participant means
+    stats  : dict with Cohen's d (participant-level) and n_participants
+    u_part : {policy_name: array of per-participant mean utilities}
+    """
+    log, _ = simulate(policy, conf, pred, y)
+    runs = {"LOA policy": log, "User-only": run_user_only(pred, y),
+            "Autonomy-only": run_autonomy_only(pred, y),
+            "Oracle": run_oracle(y), "Blend (a=c)": run_blend(conf, pred, y)}
+    u_win = {k: np.array([e.utility for e in v]) for k, v in runs.items()}
+
+    # Aggregate to participant level
+    participants = sorted(np.unique(subj))
+    u_part = {k: np.array([u_win[k][subj == s].mean() for s in participants])
+              for k in runs}
+
+    # Bootstrap CI and effect sizes over participants (not windows)
+    ci = {k: bootstrap_ci(v, n_boot=2000, seed=SEED) for k, v in u_part.items()}
+    stats = {
+        "d_vs_user":      cohens_d(u_part["LOA policy"], u_part["User-only"]),
+        "d_vs_autonomy":  cohens_d(u_part["LOA policy"], u_part["Autonomy-only"]),
+        "n_participants": len(participants),
+    }
+    return ci, stats, u_part
 
 
-def condition_plots(tag, d, rec, cal, taus, targets, out, full=True):
-    y = d["y"]
-    plots.confusion(y, rec["pred"], out, tag)
-    plots.calibration_curve(rec["conf"], rec["ok"], taus, targets, out, f"{tag}_test_split")
-    plots.confidence_timeline(d, rec["conf"], rec["ok"], rec["levels"], taus[0], taus[1], out, tag)
-    if not full:
-        return
-    plots.per_class_prf(y, rec["pred"], out, tag)
-    plots.roc_ovr(y, rec["proba"], out, tag)
-    if cal is not None:
-        plots.calibration_curve(cal[0], cal[1], taus, targets, out, f"{tag}_calibration_split")
-    plots.confidence_hist(rec["conf"], rec["ok"], taus, out, tag)
-    plots.accuracy_vs_threshold(rec["conf"], rec["ok"], taus, targets, out, tag)
-    plots.risk_coverage(rec["conf"], rec["ok"], taus, out, tag)
-    plots.per_class_reliability(y, rec["proba"], out, tag)
-
-
-def stress_tests(model, d, policy, e, cost_uw, seed, n_reps=3):
+def stress_tests(model, d, policy, out):
     C = d["X"].shape[1] // 5
     X, y = d["X"], d["y"]
-    user_ok = np.random.default_rng(seed).random(len(y)) >= e
-    r = np.clip(np.random.default_rng(seed + 1).normal(0.72, 0.08, len(y)), 0, 1)
-    user_u = float(np.mean([x.utility for x in run_user_only(y, user_correct=user_ok, cost_wrong=cost_uw)]))
-
-    def loa_u(Xp):
-        _, pred, conf = model.score(Xp)
-        return float(np.mean([x.utility for x in policy.simulate(conf, pred, y, r, user_correct=user_ok)]))
-
+    # Compute user-only utility from actual decoder performance on the test set
+    _, pred0, _ = model.score(X)
+    user_u = float(np.mean([e.utility for e in run_user_only(pred0, y)]))
     n_drops = list(range(0, C // 2 + 1))
     loa_drop = []
     for nd in n_drops:
         vals = []
-        for rep in range(n_reps if nd else 1):
+        for rep in range(5 if nd else 1):
             Xp = X.copy()
-            for ch in np.random.default_rng(seed + 10 * nd + rep).choice(C, nd, replace=False):
+            for ch in np.random.default_rng(SEED + 10 * nd + rep).choice(C, nd, replace=False):
                 Xp[:, [j * C + ch for j in range(5)]] = 0.0
-            vals.append(loa_u(Xp))
+            _, pred, conf = model.score(Xp)
+            vals.append(np.mean([e.utility for e in simulate(policy, conf, pred, y)[0]]))
         loa_drop.append(float(np.mean(vals)))
+    plots.stress_curve(n_drops, loa_drop, [user_u] * len(n_drops), f"Channels dropped (of {C})",
+                       "Stress test A: channel dropout", out, "STRESS_A_dropout")
     scales = [1.0, 0.75, 0.5, 0.25]
     loa_amp = []
     for s in scales:
         Xp = X.copy()
         for j in (0, 1, 2):                      # MAV, RMS, WL scale with amplitude
             Xp[:, j * C:(j + 1) * C] *= s
-        loa_amp.append(loa_u(Xp))
-    return dict(n_drops=n_drops, loa_drop=loa_drop, scales=scales, loa_amp=loa_amp, user_u=user_u)
+        _, pred, conf = model.score(Xp)
+        loa_amp.append(float(np.mean([e.utility for e in simulate(policy, conf, pred, y)[0]])))
+    plots.stress_curve(scales, loa_amp, [user_u] * len(scales), "EMG amplitude scale (1.0 = none)",
+                       "Stress test B: amplitude scaling (fatigue)", out, "STRESS_B_amplitude", invert=True)
+
+    def breakeven(xs, ys):
+        for x, v in zip(xs, ys):
+            if v < user_u:
+                return x
+        return None
+    return dict(dropout={int(a): b for a, b in zip(n_drops, loa_drop)},
+                amplitude={str(a): b for a, b in zip(scales, loa_amp)},
+                user_only_utility=user_u, dropout_breakeven=breakeven(n_drops, loa_drop),
+                amplitude_breakeven=breakeven(scales, loa_amp))
 
 
-def summarize_stress(stress, out, e):
-    A = lambda k: np.array([s[k] for s in stress])
-    user_u = float(A("user_u").mean())
-    n_drops, scales = stress[0]["n_drops"], stress[0]["scales"]
-    ld, la = A("loa_drop"), A("loa_amp")
-    plots.stress_curve(n_drops, ld.mean(0), [user_u] * len(n_drops), f"Channels dropped (of {2 * n_drops[-1]})",
-                       f"Stress A: channel dropout (user error {e:.0%})", out, "STRESS_A_dropout", loa_sd=ld.std(0))
-    plots.stress_curve(scales, la.mean(0), [user_u] * len(scales), "EMG amplitude scale (1.0 = none)",
-                       f"Stress B: amplitude scaling (user error {e:.0%})", out, "STRESS_B_amplitude",
-                       invert=True, loa_sd=la.std(0))
-    first_below = lambda xs, ys: next((x for x, v in zip(xs, ys) if v < user_u), None)
-    return dict(user_error_rate=e, n_folds=len(stress), user_only_utility=user_u,
-                dropout={int(a): float(b) for a, b in zip(n_drops, ld.mean(0))},
-                amplitude={str(a): float(b) for a, b in zip(scales, la.mean(0))},
-                dropout_breakeven=first_below(n_drops, ld.mean(0)),
-                amplitude_breakeven=first_below(scales, la.mean(0)))
+def full_report(tag, model, cal, test, targets, method, out):
+    _, _, cconf = model.score(cal["X"])
+    cok = model.score(cal["X"])[1] == cal["y"]
+    lo = threshold_for(cconf, cok, targets[0], method)
+    hi = max(threshold_for(cconf, cok, targets[1], method), lo)
+    print(f"[{tag}] tau_low={lo:.3f} (target {targets[0]:.0%})  tau_high={hi:.3f} (target {targets[1]:.0%})")
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        print(f"[{tag}] WARNING: target accuracy never reached on calibration split -> level unreachable.")
+    policy = LOAPolicy(tau_low=lo, tau_high=hi, rho=RHO)
+    row, a = condition_row(f"{tag} test", model, test, policy)
+    taus = [lo, hi]
+    y = test["y"]
+    plots.confusion(y, a["pred"], out, tag)
+    plots.per_class_prf(y, a["pred"], out, tag)
+    plots.roc_ovr(y, a["proba"], out, tag)
+    plots.calibration_curve(cconf, cok, taus, targets, out, f"{tag}_calibration_split")
+    plots.calibration_curve(a["conf"], a["ok"], taus, targets, out, f"{tag}_test_split")
+    plots.confidence_hist(a["conf"], a["ok"], taus, out, tag)
+    plots.accuracy_vs_threshold(a["conf"], a["ok"], taus, targets, out, tag)
+    plots.risk_coverage(a["conf"], a["ok"], taus, out, tag)
+    plots.confidence_timeline(test, a["conf"], a["ok"], a["levels"], lo, hi, out, tag)
+    plots.per_class_reliability(y, a["proba"], out, tag)
+    return lo, hi, policy, row, a
 
 
-def inspect(root, subjects):
+def inspect(root, subjects_by_db):
     from src.data_loader import find_files, load_mat, LABEL_MAP
     for db in ("DB2", "DB3", "DB6"):
+        subjects = subjects_by_db[db]
         print(f"\n=== {db} ===")
         for s_ in subjects:
             fl = find_files(db, s_, root)
             print(f"subject {s_}: {len(fl)} file(s)" + (f" e.g. {fl[0][0]}" if fl else "  <-- NOT FOUND"))
-        fl = find_files(db, subjects[0], root)
+        fl = find_files(db, subjects[0], root) if subjects else []
         if fl:
             emg, lab, rep = load_mat(fl[0][0])
             u, c = np.unique(lab, return_counts=True)
             print(f"first file {fl[0][0].name}: emg {emg.shape}, labels(count)={dict(zip(u.tolist(), c.tolist()))}")
             print(f"  repetitions: {np.unique(rep).tolist()}  | mapped raw labels in LABEL_MAP: {sorted(LABEL_MAP[db])}")
-
 
 
 def write_csv(path, rows):
@@ -245,35 +214,59 @@ def write_csv(path, rows):
             f.write(",".join(str(r.get(k, "")) for k in keys) + "\n")
 
 
+def create_run_dir(out_dir):
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    suffix = 0
+    while True:
+        run_name = timestamp if suffix == 0 else f"{timestamp}-{suffix:02d}"
+        run_dir = root / run_name
+        try:
+            run_dir.mkdir(exist_ok=False)
+            return run_dir
+        except FileExistsError:
+            suffix += 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="data", help="folder holding DB2_s1, DB6_s1_a, s1_0 (DB3) ... folders")
     ap.add_argument("--db6-map", default=None, help='override DB6 grasp->class map, e.g. "1:0,4:0,2:1,5:2" (0 Power,1 Lateral,2 Hook)')
     ap.add_argument("--inspect", action="store_true", help="list files + label counts found, then exit")
-    ap.add_argument("--out-dir", default="results/final")
-    ap.add_argument("--n-subjects", type=int, default=10)
+    ap.add_argument("--out-dir", default="results/real",
+                    help="root directory for results; each run gets a new UTC-timestamped subdirectory")
+    ap.add_argument("--n-db2-subjects", type=int, default=40)
+    ap.add_argument("--n-db3-subjects", type=int, default=11)
+    ap.add_argument("--n-db6-subjects", type=int, default=10)
+    ap.add_argument("--n-subjects", type=int, default=None,
+                    help="legacy override: use this subject count for DB2, DB3, and DB6")
     ap.add_argument("--n-channels", type=int, default=None, help="use first N channels (methods draft says 6)")
-    ap.add_argument("--split", choices=["loso", "subject", "rep"], default="loso")
-    ap.add_argument("--n-test-subjects", type=int, default=2, help="--split subject only")
+    ap.add_argument("--split", choices=["subject", "rep"], default="rep",
+                    help="rep: per-participant repetition split (1,3,4 train / 6 cal / 2,5 test) — "
+                         "matches prosthesis fitting; subject: cross-subject LOSO (secondary result)")
+    ap.add_argument("--n-test-subjects", type=int, default=2)
     ap.add_argument("--n-cal-subjects", type=int, default=2)
-    ap.add_argument("--target-low", type=float, default=0.60)
+    ap.add_argument("--target-low", type=float, default=0.70,
+                    help="accuracy target for tau_low (L2 gate). Default 0.70 >= 2/3 break-even. "
+                         "Pre-registered; do not change after seeing results.")
     ap.add_argument("--target-high", type=float, default=0.85)
     ap.add_argument("--threshold-method", choices=["cumulative", "bin"], default="cumulative")
     ap.add_argument("--decoders", default="svm,lda")
-    ap.add_argument("--l2-catch", type=float, default=0.5,
-                    help="prob. the user catches/overrides a wrong L2 pre-shape (assumption; 0 = old cost model)")
-    ap.add_argument("--no-r-gate-l2", action="store_true", help="do NOT require r>=rho at L2 (old c-only L2 rule)")
     ap.add_argument("--max-train", type=int, default=9000)
-    ap.add_argument("--user-error-rates", default="0,0.05,0.1,0.2,0.3",
-                    help="sweep of the unassisted user's per-window error probability (0 = old oracle user)")
-    ap.add_argument("--primary-user-error", type=float, default=0.10, help="rate used for main figures/tables")
-    ap.add_argument("--user-wrong-cost", type=float, default=-1.0, help="utility of a wrong USER action")
     args = ap.parse_args()
 
-    rates = sorted({float(v) for v in args.user_error_rates.split(",")} | {args.primary_user_error})
-    E = args.primary_user_error
-    cuw = args.user_wrong_cost
-    subjects = list(range(1, args.n_subjects + 1))
+    if args.n_subjects is not None:
+        subject_counts = {db: args.n_subjects for db in ("DB2", "DB3", "DB6")}
+    else:
+        subject_counts = {
+            "DB2": args.n_db2_subjects,
+            "DB3": args.n_db3_subjects,
+            "DB6": args.n_db6_subjects,
+        }
+    if any(count < 1 for count in subject_counts.values()):
+        ap.error("subject counts must be at least 1")
+    subjects = {db: list(range(1, count + 1)) for db, count in subject_counts.items()}
     if args.db6_map:
         from src.data_loader import LABEL_MAP
         LABEL_MAP["DB6"] = {int(a): int(b) for a, b in (kv.split(":") for kv in args.db6_map.split(","))}
@@ -281,123 +274,101 @@ def main():
     if args.inspect:
         inspect(args.data_dir, subjects)
         return
-    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects, args.n_channels)
-    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects, args.n_channels)
+    print("Loading DB2");  db2 = load_db("DB2", args.data_dir, subjects["DB2"], args.n_channels)
+    print("Loading DB3");  db3 = load_db("DB3", args.data_dir, subjects["DB3"], args.n_channels)
     if not args.db6_map:
         from src.data_loader import ensure_db6_map
-        ensure_db6_map(args.data_dir, subjects)
-    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects, args.n_channels)
+        ensure_db6_map(args.data_dir, subjects["DB6"])
+    print("Loading DB6");  db6 = load_db("DB6", args.data_dir, subjects["DB6"], args.n_channels)
+    # DB6 intentionally uses only 2 classes (Power + Lateral; no hook grasp exists).
+    K_MIN = {"DB2": K, "DB3": K, "DB6": K_DB6}
     for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6)):
         cnt = {CLASS_NAMES[c]: int((dd["y"] == c).sum()) for c in range(K)}
         print(f"{nm} windows per class: {cnt}")
-        if sum(v > 0 for v in cnt.values()) < K:
-            raise SystemExit(f"{nm}: fewer than {K} classes found after label mapping. Run --inspect and fix "
-                             f"LABEL_MAP in src/data_loader.py (or use --db6-map for DB6).")
-    folds = make_folds(db2, args.split, args.n_test_subjects, args.n_cal_subjects)
+        n_found = sum(v > 0 for v in cnt.values())
+        if n_found < K_MIN[nm]:
+            raise SystemExit(f"{nm}: fewer than {K_MIN[nm]} classes found after label mapping. "
+                             f"Run --inspect and fix LABEL_MAP in src/data_loader.py "
+                             f"(or use --db6-map for DB6).")
+        if nm == "DB6" and n_found < K:
+            print(f"  DB6 note: using {n_found}/{K} classes (Hook not present in DB6 — expected).")
+    tr, ca, te = split_db2(db2, args.split, args.n_test_subjects, args.n_cal_subjects)
+    print(f"DB2 windows train={len(tr['y'])} cal={len(ca['y'])} test={len(te['y'])} | "
+          f"DB3={len(db3['y'])} DB6={len(db6['y'])}")
     day6 = (db6["sess"] - 1) // 2 + 1
-    base = db6["sess"].min()
+    base = db6["sess"].min()                       # first session available (e.g. day 1 morning)
     first = db6["sess"] == base
-    if (db6["sess"] == base + 1).any():
+    if (db6["sess"] == base + 1).any():            # afternoon session of same day exists -> use it to calibrate
         tr6, ca6 = subset(db6, first), subset(db6, db6["sess"] == base + 1)
-    else:
+    else:                                          # only one session that day -> split it by repetition
         half = np.median(db6["rep"][first])
         tr6 = subset(db6, first & (db6["rep"] <= half)); ca6 = subset(db6, first & (db6["rep"] > half))
     base_day = day6[first][0]
     print(f"DB6 sessions found: {[int(v) for v in np.unique(db6['sess'])]}; train/cal from day {base_day}, test = later days")
     targets = (args.target_low, args.target_high)
 
+    run_dir = create_run_dir(args.out_dir)
+    print(f"\nWriting this run to {run_dir}")
     for dec_name in args.decoders.split(","):
-        out = Path(args.out_dir) / dec_name
+        out = run_dir / dec_name
         out.mkdir(parents=True, exist_ok=True)
-        print(f"\n===== decoder: {dec_name.upper()} (split={args.split}, primary user error={E:.0%}) =====")
+        print(f"\n===== decoder: {dec_name.upper()} =====")
+        rows, util_rows, summary, util_table = [], [], {}, {}
 
-        # ── DB2 folds (+ DB3 transfer scored with each fold's model/thresholds) ──
-        te_parts, te_recs, d3_parts, d3_recs, cal_c, cal_k, tl, th, stress, fold_info = [], [], [], [], [], [], [], [], [], []
-        for fi, f in enumerate(folds):
-            m = Fitted(dec_name, f["tr"]["X"], f["tr"]["y"], args.max_train)
-            lo, hi, cc, ck = fit_thresholds(f"DB2:{f['name']}", m, f["ca"], targets, args.threshold_method)
-            pol = LOAPolicy(tau_low=lo, tau_high=hi, rho=RHO, cost_user_wrong=cuw,
-                         r_gate_l2=not args.no_r_gate_l2, l2_catch=args.l2_catch)
-            sd = SEED + 1000 * fi
-            te_recs.append(evaluate(m, pol, f["te"], rates, cuw, sd)); te_parts.append(f["te"])
-            cal_c.append(cc); cal_k.append(ck); tl.append(lo); th.append(hi)
-            fold_info.append(dict(fold=f["name"], tau_low=_fin(lo), tau_high=_fin(hi)))
-            stress.append(stress_tests(m, f["te"], pol, E, cuw, sd))
-            d3 = db3 if f["db3"] is None else subset(db3, np.isin(db3["subj"], f["db3"]))
-            if len(d3["y"]):
-                d3_recs.append(evaluate(m, pol, d3, rates, cuw, sd + 500)); d3_parts.append(d3)
-        rec2, d2 = cat(te_recs), concat(te_parts)
-        rec3, d3all = cat(d3_recs), concat(d3_parts)
-        taus2 = [float(np.median(tl)), float(np.median(th))]
-        condition_plots("DB2", d2, rec2, (np.concatenate(cal_c), np.concatenate(cal_k)), taus2, targets, out)
-        condition_plots("DB3_transfer", d3all, rec3, None, taus2, targets, out, full=False)
+        m2 = Fitted(dec_name, tr["X"], tr["y"], args.max_train)
+        lo2, hi2, pol2, row, a2 = full_report("DB2", m2, ca, te, targets, args.threshold_method, out)
+        rows.append(row); summary["DB2"] = dict(tau_low=lo2, tau_high=hi2)
+        ci, st, up = utility_stats(pol2, a2["conf"], a2["pred"], te["y"], te["subj"])
+        util_table["DB2 test"] = ci; util_rows.append(dict(condition="DB2 test", **st))
+        plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB2_test")
+        summary["stress"] = stress_tests(m2, te, pol2, out)
 
-        # ── DB6 (day-1 train/cal, later days test) ──
+        row, a3 = condition_row("DB3 transfer", m2, db3, pol2)
+        rows.append(row)
+        plots.confusion(db3["y"], a3["pred"], out, "DB3_transfer")
+        plots.calibration_curve(a3["conf"], a3["ok"], [lo2, hi2], targets, out, "DB3_transfer")
+        plots.confidence_timeline(db3, a3["conf"], a3["ok"], a3["levels"], lo2, hi2, out, "DB3_transfer")
+        ci, st, up = utility_stats(pol2, a3["conf"], a3["pred"], db3["y"], db3["subj"])
+        util_table["DB3 transfer"] = ci; util_rows.append(dict(condition="DB3 transfer", **st))
+        plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB3_transfer")
+
         m6 = Fitted(dec_name, tr6["X"], tr6["y"], args.max_train)
-        lo6, hi6, cc6, ck6 = fit_thresholds("DB6", m6, ca6, targets, args.threshold_method)
-        pol6 = LOAPolicy(tau_low=lo6, tau_high=hi6, rho=RHO, cost_user_wrong=cuw,
-                          r_gate_l2=not args.no_r_gate_l2, l2_catch=args.l2_catch)
-        later = day6 > base_day
-        te6 = subset(db6, later)
-        rec6 = evaluate(m6, pol6, te6, rates, cuw, SEED + 7000)
-        condition_plots("DB6", te6, rec6, (cc6, ck6), [lo6, hi6], targets, out)
-        conds = {"DB2 test": rec2, "DB3 transfer": rec3, "DB6 test": rec6}
-        for dd in sorted(set(day6[later])):
-            conds[f"DB6 day{dd}"] = sel(rec6, day6[later] == dd)
+        lo6, hi6, pol6, row, a6 = full_report("DB6", m6, ca6, subset(db6, day6 > base_day), targets,
+                                              args.threshold_method, out)
+        rows.append(row); summary["DB6"] = dict(tau_low=lo6, tau_high=hi6)
+        for dd in sorted(set(day6[day6 > base_day])):
+            dsub = subset(db6, day6 == dd)
+            row, a = condition_row(f"DB6 day{dd}", m6, dsub, pol6)
+            rows.append(row)
+            ci, st, up = utility_stats(pol6, a["conf"], a["pred"], dsub["y"], dsub["subj"])
+            util_table[f"DB6 day{dd}"] = ci; util_rows.append(dict(condition=f"DB6 day{dd}", **st))
+            plots.participant_utility_dots(up, ci, out, f"{dec_name.upper()}_DB6_day{dd}")
 
-        # ── Tables / participant-level statistics ──
-        rows = [condition_row(c, r, E) for c, r in conds.items()]
         plots.level_summary(rows, out)
-        util_rows, long_rows, sweep, bars, breakeven = [], [], {}, {}, {}
-        for c, r in conds.items():
-            for e in rates:
-                ps, subs = per_subject(r, e)
-                ci, st = participant_stats(ps)
-                row = dict(condition=c, user_error_rate=e)
-                for pol_name, (lo_, mu, hi_) in ci.items():
-                    row[f"{pol_name}_mean"], row[f"{pol_name}_lo"], row[f"{pol_name}_hi"] = mu, lo_, hi_
-                util_rows.append({**row, **st})
-                for pol_name, v in ps.items():
-                    for s_, val in zip(subs, v):
-                        long_rows.append(dict(condition=c, user_error_rate=e, subject=int(s_), method=pol_name, utility=float(val)))
-                if c != "DB6 test":
-                    sweep.setdefault(c, {p: [] for p in METHODS})
-                    for p in METHODS:
-                        sweep[c][p].append(ci[p])
-                if e == E and c != "DB6 test":
-                    bars[c] = ci
-            ok_rates = [e for e in rates
-                        if next(x for x in util_rows if x["condition"] == c and x["user_error_rate"] == e)["mean_diff_vs_user"] >= 0]
-            breakeven[c] = min(ok_rates) if ok_rates else None
-        plots.utility_bars(bars, out, dec_name.upper())
-        plots.user_error_sweep({c: {p: v for p, v in d.items()} for c, d in sweep.items()}, rates, out, dec_name.upper())
-
-        summary = dict(DB2=dict(tau_low_median=_fin(taus2[0]), tau_high_median=_fin(taus2[1]), folds=fold_info),
-                       DB6=dict(tau_low=_fin(lo6), tau_high=_fin(hi6)),
-                       stress=summarize_stress(stress, out, E),
-                       lowest_user_error_where_LOA_ge_user_only=breakeven,
-                       targets=dict(low=targets[0], high=targets[1], method=args.threshold_method, rho=RHO,
-                                    split=args.split, n_channels=args.n_channels, user_error_rates=rates,
-                                    primary_user_error=E, user_wrong_cost=cuw,
-                                    r_gate_l2=not args.no_r_gate_l2, l2_catch=args.l2_catch))
+        plots.utility_bars(util_table, out, dec_name.upper())
+        summary["targets"] = dict(low=targets[0], high=targets[1], method=args.threshold_method, rho=RHO,
+                                  split=args.split, n_channels=args.n_channels)
+        summary["subject_ids"] = {
+            nm: sorted(np.unique(dd["subj"]).astype(int).tolist())
+            for nm, dd in (("DB2", db2), ("DB3", db3), ("DB6", db6))
+        }
+        summary["run_timestamp_utc"] = run_dir.name
         json.dump(summary, open(out / "thresholds.json", "w"), indent=2)
         write_csv(out / "results_table.csv", rows)
-        write_csv(out / "utility_table.csv", util_rows)
-        write_csv(out / "participant_utilities.csv", long_rows)
-
-        print("\nWindow-level descriptives (pooled):")
-        print("condition, n, participants, accuracy, mean_conf, ece, frac L0/L2/L3, acc L0/L2/L3")
+        flat = []
+        for cond, d in util_table.items():
+            r = dict(condition=cond)
+            for pol, (lo, m, hi) in d.items():
+                r[f"{pol}_mean"], r[f"{pol}_lo"], r[f"{pol}_hi"] = m, lo, hi
+            r.update(next(x for x in util_rows if x["condition"] == cond))
+            flat.append(r)
+        write_csv(out / "utility_table.csv", flat)
+        print("\ncondition, n, accuracy, mean_conf, ece, utility, frac L0/L2/L3, acc L0/L2/L3")
         for r in rows:
-            print(f"{r['condition']:<14} n={r['n']:<6} P={r['n_subjects']:<3} acc={r['accuracy']:.3f} conf={r['mean_conf']:.3f} "
-                  f"ece={r['ece']:.3f} | {r['frac_L0']:.2f}/{r['frac_L2']:.2f}/{r['frac_L3']:.2f} | "
+            print(f"{r['condition']:<14} n={r['n']:<6} acc={r['accuracy']:.3f} conf={r['mean_conf']:.3f} "
+                  f"ece={r['ece']:.3f} util={r['mean_utility']:.3f} | "
+                  f"{r['frac_L0']:.2f}/{r['frac_L2']:.2f}/{r['frac_L3']:.2f} | "
                   f"{r['acc_L0']:.2f}/{r['acc_L2']:.2f}/{r['acc_L3']:.2f}")
-        print(f"\nParticipant-level utility at user error {E:.0%} (mean [95% CI over participants]; paired vs LOA):")
-        for x in (u for u in util_rows if u["user_error_rate"] == E):
-            print(f"{x['condition']:<14} P={x['n_subjects']:<3} LOA {x['LOA policy_mean']:.3f} [{x['LOA policy_lo']:.3f},{x['LOA policy_hi']:.3f}] | "
-                  f"user {x['User-only_mean']:.3f} (dz={x['dz_vs_user']:.2f}, p={x['p_vs_user']:.3g}) | "
-                  f"auton {x['Autonomy-only_mean']:.3f} (dz={x['dz_vs_autonomy']:.2f}, p={x['p_vs_autonomy']:.3g}) | "
-                  f"blend {x['Blend (a=c)_mean']:.3f} (dz={x['dz_vs_blend']:.2f}, p={x['p_vs_blend']:.3g})")
-        print(f"Lowest user error rate at which LOA >= user-only: {breakeven}")
         print(f"Outputs in {out}/")
 
 

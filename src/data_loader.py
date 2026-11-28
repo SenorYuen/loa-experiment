@@ -2,7 +2,7 @@
 NinaPro loader: unzip -> find .mat files -> window -> Hudgins features.
 
 Zip naming expected (any folder, searched recursively):
-    DB2_s1.zip ... DB2_s10.zip,  DB3_s1.zip ... DB3_s10.zip,  DB6_s1.zip ... DB6_s10.zip
+    DB2_s1.zip ... DB2_s40.zip,  DB3_s1.zip ... DB3_s11.zip,  DB6_s1.zip ... DB6_s10.zip
 
 Files used inside the zips:
     DB2 / DB3 : S{n}_E2_A1.mat          (Exercise 2 = 23 grasps)
@@ -23,19 +23,43 @@ from scipy.signal import butter, filtfilt
 FS = 2000
 WIN = int(0.200 * FS)        # 200 ms decision window
 STRIDE = WIN // 2            # 100 ms hop
+
+# DB2 / DB3 use all three classes.
 CLASS_NAMES = ["Power", "Lateral", "Hook"]
 K = len(CLASS_NAMES)
 
+# DB6 (Pizzolato et al. 2017, PLOS ONE) has 7 grasps but no fixed-hook grasp.
+# We therefore use only Power and Lateral for DB6.
+# Reviewer note: "If Hook does not exist in DB6, say so and use fewer classes."
+CLASS_NAMES_DB6 = ["Power", "Lateral"]
+K_DB6 = len(CLASS_NAMES_DB6)
+
 # Raw NinaPro movement label -> class index (0 Power, 1 Lateral, 2 Hook).
-# DB2/DB3 Exercise 2 grasp numbering: 1 large diameter, 2 small diameter, 3 fixed hook,
-# 5 medium wrap, 10 power sphere, 17 lateral, 20 power disk.
-# !! VERIFY against the Ninapro codebook. !!
+#
+# DB2 / DB3 Exercise E2 grasp numbering (from Atzori et al. 2014 Sci. Data codebook):
+#   1  large diameter       -> Power
+#   2  small diameter       -> Power  (rounded/cylindrical, still a power-type grasp)
+#   3  fixed hook           -> Hook
+#   5  medium wrap          -> Power
+#  10  power sphere         -> Power
+#  17  lateral (key) pinch  -> Lateral
+#  20  power disk           -> Power
+# (Labels arrive as 18-40 for E2; window_file() subtracts 17 to restore 1-23.)
+#
+# DB6 (Pizzolato et al. 2017) seven grasps, with label numbers as documented at
+# https://ninapro.hevs.ch/instructions/DB6.html :
+#   1  Large diameter (cylindrical power)  -> Power  (class 0)
+#   2  Lateral (key) pinch                 -> Lateral (class 1)
+#   3  Parallel extension                  -> (not mapped; not a power/lat/hook grasp)
+#   4  Tripod                              -> (not mapped)
+#   5  Power sphere                        -> Power  (class 0)
+#   6  Precision disk                      -> (not mapped)
+#   7  Index finger extension              -> (not mapped)
+# DB6 contains NO fixed-hook grasp; K_DB6 = 2 (Power, Lateral only).
 LABEL_MAP = {
     "DB2": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1, 3: 2},
     "DB3": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1, 3: 2},
-    # !! PLACEHOLDER: DB6 has 7 grasps; confirm numbering at
-    #    https://ninapro.hevs.ch/instructions/DB6.html and edit. !!
-    "DB6": {1: 0, 4: 0, 2: 1, 5: 2},
+    "DB6": {1: 0, 5: 0, 2: 1},   # Power (0) and Lateral (1) only — no hook in DB6
 }
 LABEL_OFFSET = {"DB2": 0, "DB3": 0, "DB6": 0}   # add to raw labels if yours are offset
 

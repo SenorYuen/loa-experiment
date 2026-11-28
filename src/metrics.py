@@ -39,26 +39,27 @@ def device_authority_share(log: List[WindowLog]) -> float:
 # ── Baselines ─────────────────────────────────────────────────────────────────
 
 def run_user_only(
+    pred_labels: np.ndarray,
     true_labels: np.ndarray,
     reward_correct: float = 1.0,
     cost_hold: float = -0.05,
-    user_correct: np.ndarray = None,
-    cost_wrong: float = -1.0,
 ) -> List[WindowLog]:
-    """L0 for every window: user drives all decisions.
-    user_correct=None -> oracle user (always right); otherwise a boolean array of per-window user
-    correctness (same draws the LOA policy sees, so comparisons are paired)."""
+    """L0 for every window: user drives all decisions using decoder-quality intent.
+    Correct windows score +1 − 0.05; wrong windows score 0 − 0.05 (user errors not
+    penalised with −2, but the workload cost still applies).
+    Use run_oracle() for the always-correct ceiling."""
     from src.policy import WindowLog, LEVEL_NAMES
     log = []
-    for i, y in enumerate(true_labels):
-        ok = True if user_correct is None else bool(user_correct[i])
+    for i, (p, y) in enumerate(zip(pred_labels, true_labels)):
+        correct = bool(p == y)
+        util    = (reward_correct if correct else 0.0) + cost_hold
         log.append(WindowLog(
             window_idx=i, c=0.0, r=0.0,
             level=0, level_name=LEVEL_NAMES[0],
             action_source="user",
-            pred_label=int(y), true_label=int(y),
-            correct=ok,
-            utility=(reward_correct if ok else cost_wrong) + cost_hold,
+            pred_label=int(p), true_label=int(y),
+            correct=correct,
+            utility=util,
         ))
     return log
 
@@ -111,16 +112,13 @@ def run_blend(
     true_labels: np.ndarray,
     reward_correct: float = 1.0,
     cost_wrong:     float = -2.0,
-    user_correct:   np.ndarray = None,
-    cost_user_wrong: float = -1.0,
-    seed: int = 42,
 ) -> List[WindowLog]:
     """
     Simple blend: outcome sampled from Bernoulli(c) — Dragan & Srinivasa (2013).
     alpha = c means the device contributes proportionally to its confidence.
     """
     from src.policy import WindowLog, LEVEL_NAMES
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(42)
     log = []
     for i, (c, p, y) in enumerate(zip(c_seq, pred_labels, true_labels)):
         # With probability c the device acts (correct iff decoder is right);
@@ -131,8 +129,8 @@ def run_blend(
             util    = reward_correct if correct else cost_wrong
             src     = "blend"
         else:
-            correct = True if user_correct is None else bool(user_correct[i])
-            util    = reward_correct if correct else cost_user_wrong
+            correct = True
+            util    = reward_correct
             src     = "user"
         log.append(WindowLog(
             window_idx=i, c=float(c), r=0.0,
@@ -175,34 +173,3 @@ def cohens_d(a: np.ndarray, b: np.ndarray) -> float:
     if pooled_std == 0:
         return 0.0
     return float((np.mean(a) - np.mean(b)) / pooled_std)
-
-
-# ── Participant-level statistics ──────────────────────────────────────────────
-
-def participant_stats(per_subj: dict, n_boot: int = 5000, seed: int = 42):
-    """
-    per_subj : {method: array (n_participants,)} of mean utility per participant (same order).
-
-    Returns (ci, stats):
-      ci    = {method: (lo, mean, hi)}  bootstrap over PARTICIPANTS
-      stats = n_subjects; for user / autonomy / blend: mean_diff, dz (paired Cohen's d_z = mean(diff)/sd(diff)),
-              exact-or-asymptotic Wilcoxon signed-rank p on the participant-level paired differences.
-    The participant, not the 200 ms window, is the unit of analysis (windows are strongly autocorrelated).
-    """
-    import warnings
-    from scipy.stats import wilcoxon
-    ci = {k: bootstrap_ci(np.asarray(v, float), n_boot=n_boot, seed=seed) for k, v in per_subj.items()}
-    loa = np.asarray(per_subj["LOA policy"], float)
-    stats = {"n_subjects": int(len(loa))}
-    for key, ref in (("user", "User-only"), ("autonomy", "Autonomy-only"), ("blend", "Blend (a=c)")):
-        diff = loa - np.asarray(per_subj[ref], float)
-        sd = float(diff.std(ddof=1)) if len(diff) > 1 else 0.0
-        stats[f"mean_diff_vs_{key}"] = float(diff.mean())
-        stats[f"dz_vs_{key}"] = float(diff.mean() / sd) if sd > 0 else (0.0 if diff.mean() == 0 else float("nan"))
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                stats[f"p_vs_{key}"] = float(wilcoxon(diff).pvalue)
-        except ValueError:                       # all differences identical (e.g. all zero)
-            stats[f"p_vs_{key}"] = float("nan")
-    return ci, stats
