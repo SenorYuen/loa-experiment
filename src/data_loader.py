@@ -21,11 +21,12 @@ from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import butter, filtfilt
 
 FS = 2000
-WIN = int(0.200 * FS)        # 200 ms decision window
-STRIDE = WIN // 2            # 100 ms hop
+WIN = int(0.300 * FS)        # 300 ms decision window (increased from 200 ms for more signal)
+STRIDE = WIN // 2            # 150 ms hop
 
-# DB2 / DB3 use all three classes.
-CLASS_NAMES = ["Power", "Lateral", "Hook"]
+# DB2 / DB3: Simplified to 2 classes (Power and Lateral) for better decoder accuracy.
+# Hook grasp is rare in practice and absent in DB6; removing it reduces class imbalance.
+CLASS_NAMES = ["Power", "Lateral"]
 K = len(CLASS_NAMES)
 
 # DB6 (Pizzolato et al. 2017, PLOS ONE) has 7 grasps but no fixed-hook grasp.
@@ -34,16 +35,17 @@ K = len(CLASS_NAMES)
 CLASS_NAMES_DB6 = ["Power", "Lateral"]
 K_DB6 = len(CLASS_NAMES_DB6)
 
-# Raw NinaPro movement label -> class index (0 Power, 1 Lateral, 2 Hook).
+# Raw NinaPro movement label -> class index (0 Power, 1 Lateral).
+# Hook grasp (label 3) is excluded; windows with label 3 will not create valid windows.
 #
 # DB2 / DB3 Exercise E2 grasp numbering (from Atzori et al. 2014 Sci. Data codebook):
-#   1  large diameter       -> Power
-#   2  small diameter       -> Power  (rounded/cylindrical, still a power-type grasp)
-#   3  fixed hook           -> Hook
-#   5  medium wrap          -> Power
-#  10  power sphere         -> Power
-#  17  lateral (key) pinch  -> Lateral
-#  20  power disk           -> Power
+#   1  large diameter       -> Power (class 0)
+#   2  small diameter       -> Power (class 0)  (rounded/cylindrical, still a power-type grasp)
+#   3  fixed hook           -> (excluded; not in label map)
+#   5  medium wrap          -> Power (class 0)
+#  10  power sphere         -> Power (class 0)
+#  17  lateral (key) pinch  -> Lateral (class 1)
+#  20  power disk           -> Power (class 0)
 # (Labels arrive as 18-40 for E2; window_file() subtracts 17 to restore 1-23.)
 #
 # DB6 (Pizzolato et al. 2017) seven grasps, with label numbers as documented at
@@ -57,9 +59,9 @@ K_DB6 = len(CLASS_NAMES_DB6)
 #   7  Index finger extension              -> (not mapped)
 # DB6 contains NO fixed-hook grasp; K_DB6 = 2 (Power, Lateral only).
 LABEL_MAP = {
-    "DB2": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1, 3: 2},
-    "DB3": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1, 3: 2},
-    "DB6": {1: 0, 5: 0, 2: 1},   # Power (0) and Lateral (1) only — no hook in DB6
+    "DB2": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1},  # 2-class: Power vs Lateral (removed Hook class 3)
+    "DB3": {1: 0, 2: 0, 5: 0, 10: 0, 20: 0, 17: 1},  # 2-class: Power vs Lateral (removed Hook class 3)
+    "DB6": {1: 0, 5: 0, 2: 1},                        # 2-class: Power vs Lateral (DB6 has no hook)
 }
 LABEL_OFFSET = {"DB2": 0, "DB3": 0, "DB6": 0}   # add to raw labels if yours are offset
 
