@@ -32,8 +32,8 @@ loa-experiment/
 ## Quick start (synthetic data — no download required)
 
 ```bash
-pip install -r requirements.txt
-python3 generate_notebooks.py   # regenerate notebooks if needed
+uv sync
+uv run python generate_notebooks.py   # regenerate notebooks if needed
 jupyter notebook notebooks/01_decoder.ipynb
 ```
 
